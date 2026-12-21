@@ -6,7 +6,11 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -54,6 +58,99 @@ resource "varnish_cdn_service" "test" {
 }
 `, fqdn, host)
 }
+
+const (
+	testS3OriginName      = "s3"
+	testS3Bucket          = "tf-acc-test-bucket"
+	testS3Region          = "eu-north-1"
+	testS3Host            = testS3Bucket + ".s3." + testS3Region + ".amazonaws.com"
+	testS3AccessKeyID     = "tf-acc-access-key-id"
+	testS3SecretAccessKey = "tf-acc-secret-access-key"
+	testLocationKind      = "country"
+	testLocationEnv       = "VARNISH_TEST_LOCATION"
+)
+
+// serviceConfigWithS3 adds an s3 origin next to the default http origin. Nothing
+// probes the bucket on create or update, so a made-up public bucket works.
+func serviceConfigWithS3(fqdn, host, indexDocument string, withKeys bool) string {
+	keys := ""
+	if withKeys {
+		keys = fmt.Sprintf("      access_key_id     = %q\n      secret_access_key = %q\n", testS3AccessKeyID, testS3SecretAccessKey)
+	}
+	return fmt.Sprintf(`
+resource "varnish_cdn_service" "test" {
+  domain {
+    fqdn = %[1]q
+    tls  = true
+  }
+  origin {
+    name       = "default"
+    host       = %[2]q
+    port       = 80
+    is_default = true
+  }
+  origin {
+    name         = %[3]q
+    host         = %[4]q
+    enable_tls   = true
+    backend_type = "s3"
+    s3 {
+      bucket         = %[5]q
+      region         = %[6]q
+      index_document = %[7]q
+%[8]s    }
+  }
+}
+`, fqdn, host, testS3OriginName, testS3Host, testS3Bucket, testS3Region, indexDocument, keys)
+}
+
+func serviceConfigWithHSTS(fqdn, host string, hsts bool) string {
+	return fmt.Sprintf(`
+resource "varnish_cdn_service" "test" {
+  domain {
+    fqdn = %[1]q
+    tls  = true
+  }
+  origin {
+    name       = "default"
+    host       = %[2]q
+    port       = 80
+    is_default = true
+  }
+  settings = {
+    security = {
+      hsts = %[3]t
+    }
+  }
+}
+`, fqdn, host, hsts)
+}
+
+func serviceConfigWithLocations(fqdn, host string, locations ...string) string {
+	quoted := make([]string, 0, len(locations))
+	for _, l := range locations {
+		quoted = append(quoted, strconv.Quote(l))
+	}
+	return fmt.Sprintf(`
+resource "varnish_cdn_service" "test" {
+  domain {
+    fqdn = %[1]q
+    tls  = true
+  }
+  origin {
+    name       = "default"
+    host       = %[2]q
+    port       = 80
+    is_default = true
+  }
+  locations = [%[3]s]
+}
+`, fqdn, host, strings.Join(quoted, ", "))
+}
+
+const locationsDataSourceConfig = `
+data "varnish_cdn_locations" "test" {}
+`
 
 // allOptionsServiceConfig sets every field and every wizard setting at its
 // default, to prove the document round-trips without drift.
@@ -256,6 +353,249 @@ func TestAccService_allOptionsIdempotent(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestAccService_s3Origin(t *testing.T) {
+	fqdn := acctest.RandomWithPrefix("tf-acc") + ".example.com"
+	cfg := serviceConfigWithS3(fqdn, "nginx-1.example.com", "index.html", false)
+	cfgKeys := serviceConfigWithS3(fqdn, "nginx-1.example.com", "default.html", true)
+	cfgKeptKeys := serviceConfigWithS3(fqdn, "nginx-1.example.com", "home.html", true)
+	const s3Origin = "origin.1."
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckServiceDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testAccCheckServiceExists("varnish_cdn_service.test"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "origin.#", "2"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"name", testS3OriginName),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"host", testS3Host),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"backend_type", client.OriginBackendS3),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"enable_tls", "true"),
+					resource.TestCheckNoResourceAttr("varnish_cdn_service.test", s3Origin+"port"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.bucket", testS3Bucket),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.region", testS3Region),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.provider", client.S3ProviderAWS),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.index_document", "index.html"),
+					resource.TestCheckNoResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id"),
+				),
+			},
+			{
+				Config:   cfg,
+				PlanOnly: true,
+			},
+			{
+				ResourceName:      "varnish_cdn_service.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+				// verification runs async and can change between reads
+				ImportStateVerifyIgnore: []string{
+					"domain.0.verified_at",
+					"domain.0.status",
+				},
+			},
+			{
+				Config: cfgKeys,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.index_document", "default.html"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id", testS3AccessKeyID),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key", testS3SecretAccessKey),
+				),
+			},
+			{
+				Config:   cfgKeys,
+				PlanOnly: true,
+			},
+			{
+				Config: cfgKeptKeys,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.index_document", "home.html"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id", testS3AccessKeyID),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key", testS3SecretAccessKey),
+				),
+			},
+			{
+				Config:   cfgKeptKeys,
+				PlanOnly: true,
+			},
+			{
+				Config: serviceConfig(fqdn, "nginx-1.example.com"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "origin.#", "1"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "origin.0.backend_type", client.OriginBackendHTTP),
+				),
+			},
+		},
+	})
+}
+
+func TestAccService_hsts(t *testing.T) {
+	fqdn := acctest.RandomWithPrefix("tf-acc") + ".example.com"
+	on := serviceConfigWithHSTS(fqdn, "nginx-1.example.com", true)
+	off := serviceConfigWithHSTS(fqdn, "nginx-1.example.com", false)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckServiceDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: off,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "settings.security.hsts", "false"),
+					testAccCheckWizardSetting("varnish_cdn_service.test", "security.hsts", false),
+				),
+			},
+			{
+				Config:   off,
+				PlanOnly: true,
+			},
+			{
+				Config: on,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "settings.security.hsts", "true"),
+					testAccCheckWizardSetting("varnish_cdn_service.test", "security.hsts", true),
+				),
+			},
+			{
+				Config:   on,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+func TestAccService_locations(t *testing.T) {
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		t.Skipf("acceptance tests skipped unless env %q set", resource.EnvTfAcc)
+	}
+	testAccPreCheck(t)
+	location := testAccLocation(t)
+	fqdn := acctest.RandomWithPrefix("tf-acc") + ".example.com"
+	chosen := serviceConfigWithLocations(fqdn, "nginx-1.example.com", location)
+	unrestricted := serviceConfigWithLocations(fqdn, "nginx-1.example.com")
+	var serviceID int
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckServiceDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: locationsDataSourceConfig,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrWith("data.varnish_cdn_locations.test", "locations.#", func(v string) error {
+						if v == "0" {
+							return fmt.Errorf("want at least one location, got none")
+						}
+						return nil
+					}),
+					resource.TestCheckResourceAttrSet("data.varnish_cdn_locations.test", "locations.0.name"),
+					resource.TestCheckResourceAttrSet("data.varnish_cdn_locations.test", "locations.0.kind"),
+				),
+			},
+			{
+				Config: unrestricted,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "locations.#", "0"),
+					func(s *terraform.State) (err error) {
+						serviceID, err = serviceIDFromState(s, "varnish_cdn_service.test")
+						return err
+					},
+				),
+			},
+			{
+				PreConfig: func() { testAccSkipUnlessAvailable(t, serviceID, location) },
+				Config:    chosen,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testAccCheckServiceExists("varnish_cdn_service.test"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "locations.#", "1"),
+					resource.TestCheckTypeSetElemAttr("varnish_cdn_service.test", "locations.*", location),
+					resource.TestCheckResourceAttrSet("varnish_cdn_service.test", "location_state"),
+				),
+			},
+			{
+				Config:   chosen,
+				PlanOnly: true,
+			},
+			{
+				Config: serviceConfig(fqdn, "nginx-1.example.com"),
+				Check:  resource.TestCheckResourceAttr("varnish_cdn_service.test", "locations.#", "1"),
+			},
+			{
+				Config:   serviceConfig(fqdn, "nginx-1.example.com"),
+				PlanOnly: true,
+			},
+			{
+				Config: chosen,
+				// recreate to cover create with locations
+				Taint: []string{"varnish_cdn_service.test"},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testAccCheckServiceExists("varnish_cdn_service.test"),
+					resource.TestCheckResourceAttr("varnish_cdn_service.test", "locations.#", "1"),
+					resource.TestCheckTypeSetElemAttr("varnish_cdn_service.test", "locations.*", location),
+				),
+			},
+			{
+				Config: unrestricted,
+				Check:  resource.TestCheckResourceAttr("varnish_cdn_service.test", "locations.#", "0"),
+			},
+			{
+				Config:   unrestricted,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// testLocationName keeps a location name safe to put in an HCL string.
+var testLocationName = regexp.MustCompile(`^[A-Za-z0-9 _.-]+$`)
+
+// testAccLocation picks the env override, else the first country, else the first location.
+func testAccLocation(t *testing.T) string {
+	if name := os.Getenv(testLocationEnv); name != "" {
+		if !testLocationName.MatchString(name) {
+			t.Fatalf("%s %q must match %s", testLocationEnv, name, testLocationName)
+		}
+		return name
+	}
+	locations, err := testAccClient().ListLocations(context.Background())
+	if client.IsNotFound(err) {
+		t.Skip("the API has no location support: skipping the locations test")
+	}
+	if err != nil {
+		t.Fatalf("failed to list locations: %v", err)
+	}
+	locations = slices.DeleteFunc(locations, func(l client.LocationRef) bool { return !testLocationName.MatchString(l.Name) })
+	if len(locations) == 0 {
+		t.Skip("the API lists no locations to choose: skipping the locations test")
+	}
+	for _, l := range locations {
+		if l.Kind == testLocationKind {
+			return l.Name
+		}
+	}
+	return locations[0].Name
+}
+
+// testAccSkipUnlessAvailable skips when the API would refuse to serve the service from location now.
+func testAccSkipUnlessAvailable(t *testing.T, serviceID int, location string) {
+	locs, err := testAccClient().GetServiceLocations(context.Background(), serviceID)
+	if err != nil {
+		t.Fatalf("failed to read the locations of service %d: %v", serviceID, err)
+	}
+	if locs.Reason != "" {
+		t.Skipf("service %d cannot choose locations (%q): skipping the locations test", serviceID, locs.Reason)
+	}
+	available := slices.ContainsFunc(locs.Available, func(a client.LocationAvailability) bool {
+		return a.Available && strings.EqualFold(a.Name, strings.TrimSpace(location))
+	})
+	if !available {
+		t.Skipf("location %q is not available now: skipping the locations test, or set %s to another location", location, testLocationEnv)
+	}
 }
 
 // testAccCheckServiceExists confirms the service exists in the API.

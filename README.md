@@ -156,6 +156,9 @@ export VARNISH_ACCESS_TOKEN=$(curl -s -X POST -H "Authorization: Bearer $ORG_TOK
 make testacc
 ```
 
+The locations test chooses the first country from `GET /cdn/locations` and skips
+when the API lists none. Set `VARNISH_TEST_LOCATION` to choose a specific location.
+
 ### Adding a product
 
 - `internal/client/<product>.go` and `<product>_paths.go` for API calls and paths.

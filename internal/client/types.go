@@ -140,8 +140,17 @@ type LocationRef struct {
 
 // ServiceLocations is the set of locations chosen for a service. No locations means no restriction.
 type ServiceLocations struct {
-	Locations []LocationRef `json:"locations"`
-	State     string        `json:"state"`
+	Locations []LocationRef          `json:"locations"`
+	State     string                 `json:"state"`
+	Available []LocationAvailability `json:"available"`
+	// why the service cannot choose locations, empty when it can
+	Reason string `json:"reason,omitempty"`
+}
+
+// LocationAvailability says whether a service can be served from a location now.
+type LocationAvailability struct {
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
 }
 
 // serviceLocationsRequest chooses a service's locations by name.
