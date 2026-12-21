@@ -14,6 +14,10 @@ A CDN service: a set of origins and domains deployed to the CDN.
 
 ```terraform
 resource "varnish_cdn_service" "web" {
+  # Optional: serve only from these locations (see the varnish_cdn_locations
+  # data source). Omit it to keep the current choice.
+  locations = ["Sweden", "Norway"]
+
   domain {
     fqdn = "www.example.com"
     tls  = true
@@ -39,6 +43,20 @@ resource "varnish_cdn_service" "web" {
     port       = 443
     enable_tls = true
     is_default = true
+  }
+
+  # An S3 bucket as origin. host is the bucket's virtual-hosted endpoint.
+  origin {
+    name         = "assets"
+    host         = "assets.s3.eu-north-1.amazonaws.com"
+    enable_tls   = true
+    backend_type = "s3"
+    s3 {
+      bucket         = "assets"
+      region         = "eu-north-1"
+      index_document = "index.html"
+      # A private bucket also sets access_key_id and secret_access_key.
+    }
   }
 
   # Wizard configuration. Declare only the leaves you want to manage: the rest
@@ -72,6 +90,7 @@ resource "varnish_cdn_service" "web" {
 
 - `deployed` (Boolean) Whether the service is deployed. Services auto-deploy on create.
 - `domain` (Block List) Domains served by this service. (see [below for nested schema](#nestedblock--domain))
+- `locations` (Set of String) Names of the locations the service is served from, as listed by the varnish_cdn_locations data source. Choose one region, or one or more countries. Names match case-insensitively. An empty set removes the restriction. Omit it to keep the current choice. APIs without location support report an empty set and reject a non-empty one.
 - `origin` (Block List) Origin servers for the service. Exactly one should be marked is_default. (see [below for nested schema](#nestedblock--origin))
 - `settings` (Attributes) Wizard (caching/security/routing) configuration. Every leaf is optional and computed: leaves you do not set keep tracking the server, so unmanaged parts of the wizard never show as drift. Removing a leaf you previously set does not revert it, it only stops managing it. An omitted field tracks the service's current value, which starts from its wizard answer template default; terraform plan and import show the effective values. What the fields mean is documented at https://www.varnish-cdn.com/docs/configuration. (see [below for nested schema](#nestedatt--settings))
 - `wizard_answer_template_id` (Number) Wizard answer template id used at creation time. Defaults to the latest available template when omitted. Available ids come from the varnish_cdn_wizard_templates data source (answerTemplates[].id). Changing it recreates the service, except when state holds no value yet (services created before the API recorded the template id report none): setting it then only adopts it into state.
@@ -80,6 +99,7 @@ resource "varnish_cdn_service" "web" {
 
 - `created_at` (String) Creation timestamp (RFC3339).
 - `id` (String) Server-assigned service identifier.
+- `location_state` (String) Whether the service is served from its chosen locations: settled, migrating or blocked. Null when the API has no location support.
 - `name` (String) Service name. Set from the first domain at creation. It can be renamed in the UI.
 - `origin_secret` (String, Sensitive) Shared secret the CDN sends to origins.
 - `status` (String) Service status (deployed/undeployed/unknown).
@@ -114,14 +134,34 @@ Required:
 
 - `host` (String) Origin hostname or IP.
 - `name` (String) Origin name.
-- `port` (Number) Origin port (e.g. 80 or 443).
 
 Optional:
 
 - `allow_insecure_tls` (Boolean) Skip origin TLS certificate verification.
+- `backend_type` (String) Origin type: http, or s3 for an S3 bucket configured in the s3 block.
 - `enable_tls` (Boolean) Connect to the origin over TLS.
 - `host_header` (String) Host header to send to the origin.
 - `is_default` (Boolean) Whether this is the default origin.
+- `port` (Number) Origin port (e.g. 80 or 443). Required for http origins, not allowed for s3 origins.
+- `s3` (Block, Optional) S3 bucket of an s3 origin. Required when backend_type is s3, not allowed otherwise. The origin's host must be the bucket's virtual-hosted endpoint, starting with "<bucket>.", enable_tls must be true, and port, host_header and allow_insecure_tls must be unset. (see [below for nested schema](#nestedblock--origin--s3))
+
+<a id="nestedblock--origin--s3"></a>
+### Nested Schema for `origin.s3`
+
+Required:
+
+- `bucket` (String) Bucket name, in lower case.
+- `region` (String) Bucket region, e.g. eu-north-1.
+
+Optional:
+
+- `access_key_id` (String) Access key id of a private bucket. Set it together with secret_access_key. The API cannot clear credentials: removing both from the configuration keeps the stored key pair.
+- `error_document` (String) Absolute path of the page served on errors, e.g. /404.html.
+- `error_document_max_age` (Number) Max age in seconds of the error document response. Requires error_document.
+- `index_document` (String) File name served for a directory request, e.g. index.html.
+- `provider` (String) aws, gcp, or custom for another S3-compatible service that uses AWS SigV4 signing.
+- `secret_access_key` (String, Sensitive) Secret access key. Stored in state (sensitive). The API never returns it, so drift cannot be detected. It is sent only when the configured value changes. Removing it from the configuration keeps the stored key.
+
 
 
 <a id="nestedatt--settings"></a>
@@ -134,7 +174,7 @@ Optional:
 - `headers` (Attributes) (see [below for nested schema](#nestedatt--settings--headers))
 - `high_availability` (Attributes) (see [below for nested schema](#nestedatt--settings--high_availability))
 - `optimisation` (Attributes) (see [below for nested schema](#nestedatt--settings--optimisation))
-- `overrides` (Attributes List) Custom rules: settings applied only to requests matching the given paths, extensions or origin. The list is declared in full and is applied in order. (see [below for nested schema](#nestedatt--settings--overrides))
+- `overrides` (Attributes List) Custom rules: settings applied only to requests matching the given paths, extensions or origin. The list is declared in full and is applied in order. Settings that apply to the whole service, marked as such in their description, have no effect in an override. Secret settings cannot be used in an override. (see [below for nested schema](#nestedatt--settings--overrides))
 - `query_params` (Attributes) (see [below for nested schema](#nestedatt--settings--query_params))
 - `security` (Attributes) (see [below for nested schema](#nestedatt--settings--security))
 
@@ -178,6 +218,7 @@ Optional:
 - `backend_retry` (Boolean) Wizard setting general.backendRetry.
 - `cacheable_ttl_override` (String) Wizard setting general.cacheableTTLOverride.
 - `chunked_body` (Attributes) (see [below for nested schema](#nestedatt--settings--general--chunked_body))
+- `debug_mode` (String) Wizard setting general.debugMode. Applies to the whole service. An override rule for it has no effect. Valid values: disable, enable. Wizard default: disable (omit to track the service value).
 - `enable_cacheable_ttl_override` (Boolean) Wizard setting general.enableCacheableTTLOverride.
 - `enable_error_code_ttl_override` (Boolean) Wizard setting general.enableErrorCodeTTLOverride.
 - `enable_url_rewrite` (Boolean) Wizard setting general.enableUrlRewrite.
@@ -187,7 +228,7 @@ Optional:
 - `sharding` (Attributes) (see [below for nested schema](#nestedatt--settings--general--sharding))
 - `uncacheable` (Boolean) Wizard setting general.uncacheable.
 - `uncacheable_ttl` (String) Wizard setting general.uncacheableTTL.
-- `url_decode_reserved` (String) Wizard setting general.urlDecodeReserved. Valid values: enabled, skip. Wizard default: enabled (omit to track the service value).
+- `url_decode_reserved` (String) Wizard setting general.urlDecodeReserved. Applies to the whole service. An override rule for it has no effect. Valid values: enabled, skip. Wizard default: enabled (omit to track the service value).
 - `url_rewrite` (String) Wizard setting general.urlRewrite.
 - `websocket` (String) Wizard setting general.websocket. Valid values: disable, enable, exclusive. Wizard default: disable (omit to track the service value).
 
@@ -218,7 +259,7 @@ Optional:
 - `on_auth_header` (Attributes) (see [below for nested schema](#nestedatt--settings--headers--on_auth_header))
 - `set_backend_headers` (Attributes List) Wizard setting headers.setBackendHeaders. Row values are treated as secrets and hidden from plan output. (see [below for nested schema](#nestedatt--settings--headers--set_backend_headers))
 - `set_headers_for_delivery` (Attributes List) Wizard setting headers.setHeadersForDelivery. (see [below for nested schema](#nestedatt--settings--headers--set_headers_for_delivery))
-- `true_client_ip` (Boolean) Wizard setting headers.trueClientIp.
+- `true_client_ip` (Boolean) Wizard setting headers.trueClientIp. Applies to the whole service. An override rule for it has no effect.
 - `unset_headers_for_delivery` (List of String) Wizard setting headers.unsetHeadersForDelivery.
 
 <a id="nestedatt--settings--headers--on_auth_header"></a>
@@ -355,11 +396,12 @@ Optional:
 - `allow_list` (Attributes) (see [below for nested schema](#nestedatt--settings--security--allow_list))
 - `asn_filter` (Attributes) (see [below for nested schema](#nestedatt--settings--security--asn_filter))
 - `bot_protection` (Attributes) (see [below for nested schema](#nestedatt--settings--security--bot_protection))
-- `bot_verify_settings` (String) Wizard setting security.botVerifySettings. Valid values: enabled, disabled. Wizard default: enabled (omit to track the service value).
+- `bot_verify_settings` (String) Wizard setting security.botVerifySettings. Applies to the whole service. An override rule for it has no effect. Valid values: enabled, disabled. Wizard default: enabled (omit to track the service value).
 - `deny_list` (Attributes) (see [below for nested schema](#nestedatt--settings--security--deny_list))
+- `edge_auth` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth))
 - `enable_hotlink_protection` (Boolean) Wizard setting security.enableHotlinkProtection.
 - `hotlink_protection` (Attributes) (see [below for nested schema](#nestedatt--settings--security--hotlink_protection))
-- `hsts` (Boolean) Wizard setting security.hsts.
+- `hsts` (Boolean) Wizard setting security.hsts. Applies to the whole service. An override rule for it has no effect.
 - `https_redirect` (Boolean) Wizard setting security.httpsRedirect.
 - `ratelimit` (Attributes) (see [below for nested schema](#nestedatt--settings--security--ratelimit))
 - `waf` (Attributes) (see [below for nested schema](#nestedatt--settings--security--waf))
@@ -369,7 +411,7 @@ Optional:
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.allowList.acl. Entries must not contain a comma.
+- `acl` (List of String) Wizard setting security.allowList.acl. Applies to the whole service. An override rule for it has no effect. Entries must not contain a comma.
 - `enable` (Boolean) Wizard setting security.allowList.enable.
 
 
@@ -393,8 +435,8 @@ Optional:
 
 Optional:
 
-- `captcha_ttl` (String) Wizard setting security.botProtection.captchaTtl.
-- `mode` (String) Wizard setting security.botProtection.mode. Valid values: captcha, pow, both. Wizard default: both (omit to track the service value).
+- `captcha_ttl` (String) Wizard setting security.botProtection.captchaTtl. Applies to the whole service. An override rule for it has no effect.
+- `mode` (String) Wizard setting security.botProtection.mode. Applies to the whole service. An override rule for it has no effect. Valid values: captcha, pow, both. Wizard default: both (omit to track the service value).
 - `vpow` (Boolean) Wizard setting security.botProtection.vpow.
 
 
@@ -403,9 +445,43 @@ Optional:
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.denyList.acl. Entries must not contain a comma.
+- `acl` (List of String) Wizard setting security.denyList.acl. Applies to the whole service. An override rule for it has no effect. Entries must not contain a comma.
 - `action` (String) Wizard setting security.denyList.action. Valid values: 400, 403, 404. Wizard default: 403 (omit to track the service value).
 - `enable` (Boolean) Wizard setting security.denyList.enable.
+
+
+<a id="nestedatt--settings--security--edge_auth"></a>
+### Nested Schema for `settings.security.edge_auth`
+
+Optional:
+
+- `cat` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth--cat))
+- `cat_keyset` (String, Sensitive) Wizard setting security.edgeAuth.catKeyset. Applies to the whole service. An override rule for it has no effect. Stored in state (sensitive). The API never returns it, so drift cannot be detected. It is sent only when the configured value changes, so a secret rotated outside Terraform is not overwritten by an unrelated change. Removing it from the configuration does not clear the stored secret.
+- `hmac` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth--hmac))
+- `hmac_key` (String, Sensitive) Wizard setting security.edgeAuth.hmacKey. Applies to the whole service. An override rule for it has no effect. Stored in state (sensitive). The API never returns it, so drift cannot be detected. It is sent only when the configured value changes, so a secret rotated outside Terraform is not overwritten by an unrelated change. Removing it from the configuration does not clear the stored secret.
+
+<a id="nestedatt--settings--security--edge_auth--cat"></a>
+### Nested Schema for `settings.security.edge_auth.cat`
+
+Optional:
+
+- `enable` (Boolean) Wizard setting security.edgeAuth.cat.enable.
+- `query_param` (String) Wizard setting security.edgeAuth.cat.queryParam.
+- `token_location` (String) Wizard setting security.edgeAuth.cat.tokenLocation. Valid values: header, query. Wizard default: header (omit to track the service value).
+
+
+<a id="nestedatt--settings--security--edge_auth--hmac"></a>
+### Nested Schema for `settings.security.edge_auth.hmac`
+
+Optional:
+
+- `enable` (Boolean) Wizard setting security.edgeAuth.hmac.enable.
+- `mac_header` (String) Wizard setting security.edgeAuth.hmac.macHeader.
+- `query_param` (String) Wizard setting security.edgeAuth.hmac.queryParam.
+- `timestamp_header` (String) Wizard setting security.edgeAuth.hmac.timestampHeader.
+- `token_location` (String) Wizard setting security.edgeAuth.hmac.tokenLocation. Valid values: header, query. Wizard default: header (omit to track the service value).
+- `ttl` (Number) Wizard setting security.edgeAuth.hmac.ttl.
+
 
 
 <a id="nestedatt--settings--security--hotlink_protection"></a>
@@ -421,11 +497,11 @@ Optional:
 
 Optional:
 
-- `client_credit_limit` (String) Wizard setting security.ratelimit.clientCreditLimit.
-- `client_rate` (Number) Wizard setting security.ratelimit.clientRate. It is stored as a 32 bit float, so it keeps about 7 significant digits.
-- `enable` (Boolean) Wizard setting security.ratelimit.enable.
-- `fetch_credit_limit` (String) Wizard setting security.ratelimit.fetchCreditLimit.
-- `fetch_rate` (Number) Wizard setting security.ratelimit.fetchRate. It is stored as a 32 bit float, so it keeps about 7 significant digits.
+- `client_credit_limit` (String) Wizard setting security.ratelimit.clientCreditLimit. Applies to the whole service. An override rule for it has no effect.
+- `client_rate` (Number) Wizard setting security.ratelimit.clientRate. Applies to the whole service. An override rule for it has no effect. It is stored as a 32 bit float, so it keeps about 7 significant digits.
+- `enable` (Boolean) Wizard setting security.ratelimit.enable. Applies to the whole service. An override rule for it has no effect.
+- `fetch_credit_limit` (String) Wizard setting security.ratelimit.fetchCreditLimit. Applies to the whole service. An override rule for it has no effect.
+- `fetch_rate` (Number) Wizard setting security.ratelimit.fetchRate. Applies to the whole service. An override rule for it has no effect. It is stored as a 32 bit float, so it keeps about 7 significant digits.
 
 
 <a id="nestedatt--settings--security--waf"></a>
@@ -433,19 +509,19 @@ Optional:
 
 Optional:
 
-- `atomic` (Boolean) Wizard setting security.waf.atomic.
+- `atomic` (Boolean) Wizard setting security.waf.atomic. Applies to the whole service. An override rule for it has no effect.
 - `bypass` (Attributes) (see [below for nested schema](#nestedatt--settings--security--waf--bypass))
 - `enable` (Boolean) Wizard setting security.waf.enable.
-- `mode` (String) Wizard setting security.waf.mode. Valid values: detect, deny. Wizard default: deny (omit to track the service value).
-- `owasp` (Boolean) Wizard setting security.waf.owasp.
-- `skip_rule_id` (List of String) Wizard setting security.waf.skipRuleId. Entries must not contain a comma.
+- `mode` (String) Wizard setting security.waf.mode. Applies to the whole service. An override rule for it has no effect. Valid values: detect, deny. Wizard default: deny (omit to track the service value).
+- `owasp` (Boolean) Wizard setting security.waf.owasp. Applies to the whole service. An override rule for it has no effect.
+- `skip_rule_id` (List of String) Wizard setting security.waf.skipRuleId. Applies to the whole service. An override rule for it has no effect. Entries must not contain a comma.
 
 <a id="nestedatt--settings--security--waf--bypass"></a>
 ### Nested Schema for `settings.security.waf.bypass`
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.waf.bypass.acl. Entries must not contain a comma.
+- `acl` (List of String) Wizard setting security.waf.bypass.acl. Applies to the whole service. An override rule for it has no effect. Entries must not contain a comma.
 - `enable` (Boolean) Wizard setting security.waf.bypass.enable.
 
 ## Import

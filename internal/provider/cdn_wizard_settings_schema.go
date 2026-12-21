@@ -47,6 +47,8 @@ const (
 	// kindCsvList is stored as one comma separated string, so entries cannot hold a comma
 	kindCsvList
 	kindNameValueRows
+	// kindSecret is write-only: reads return ""
+	kindSecret
 )
 
 // cdnSettingsField is a group (children) or a leaf (wizard string id and kind).
@@ -58,6 +60,7 @@ type cdnSettingsField struct {
 	options   []string // select values, in wizard order (kindString only)
 	legacy    []string // older wizard spellings of options, still valid on old services
 	dflt      string   // wizard-shipped default, shown in the description
+	global    bool     // service wide, newer APIs drop it from override rules
 	children  []cdnSettingsField
 }
 
@@ -93,6 +96,12 @@ func (f cdnSettingsField) withLegacy(values ...string) cdnSettingsField {
 	return f
 }
 
+// asGlobal marks a leaf that has no effect in override rules.
+func (f cdnSettingsField) asGlobal() cdnSettingsField {
+	f.global = true
+	return f
+}
+
 // lfsec builds a sensitive leaf.
 func lfsec(kind cdnSettingsKind, wire string) cdnSettingsField {
 	f := lf(kind, wire)
@@ -105,6 +114,7 @@ var cdnSettingsTree = []cdnSettingsField{
 	grp("general",
 		lf(kindStringList, "general.allowMethods"),
 		lf(kindBool, "general.uncacheable"),
+		lsel("general.debugMode", "disable", "disable", "enable").asGlobal(),
 		lf(kindBool, "general.enableCacheableTTLOverride"),
 		lf(kindString, "general.cacheableTTLOverride"),
 		lf(kindBool, "general.enableErrorCodeTTLOverride"),
@@ -113,7 +123,7 @@ var cdnSettingsTree = []cdnSettingsField{
 		lf(kindString, "general.firstByteTimeout"),
 		lsel("general.websocket", "disable", "disable", "enable", "exclusive"),
 		lf(kindBool, "general.allowBodyWithGet"),
-		lsel("general.urlDecodeReserved", "enabled", "enabled", "skip"),
+		lsel("general.urlDecodeReserved", "enabled", "enabled", "skip").asGlobal(),
 		lf(kindString, "general.maxReqBodySize"),
 		grp("chunked_body",
 			lsel("general.chunkedBody.action", "deny", "deny", "cache", "allow"),
@@ -151,7 +161,7 @@ var cdnSettingsTree = []cdnSettingsField{
 		// headers sent to the origin, typically carrying origin authentication
 		lfsec(kindNameValueRows, "headers.setBackendHeaders"),
 		lf(kindNameValueRows, "headers.setHeadersForDelivery"),
-		lf(kindBool, "headers.trueClientIp"),
+		lf(kindBool, "headers.trueClientIp").asGlobal(),
 	),
 	grp("cookies",
 		grp("on_cookie",
@@ -168,8 +178,8 @@ var cdnSettingsTree = []cdnSettingsField{
 	),
 	grp("security",
 		lf(kindBool, "security.httpsRedirect"),
-		lf(kindBool, "security.hsts"),
-		lsel("security.botVerifySettings", "enabled", "enabled", "disabled"),
+		lf(kindBool, "security.hsts").asGlobal(),
+		lsel("security.botVerifySettings", "enabled", "enabled", "disabled").asGlobal(),
 		lf(kindBool, "security.enableHotlinkProtection"),
 		grp("hotlink_protection",
 			lf(kindCsvList, "security.hotlinkProtection.friends"),
@@ -186,35 +196,52 @@ var cdnSettingsTree = []cdnSettingsField{
 		),
 		grp("bot_protection",
 			lf(kindBool, "security.botProtection.vpow"),
-			lsel("security.botProtection.mode", "both", "captcha", "pow", "both"),
-			lf(kindString, "security.botProtection.captchaTtl"),
+			lsel("security.botProtection.mode", "both", "captcha", "pow", "both").asGlobal(),
+			lf(kindString, "security.botProtection.captchaTtl").asGlobal(),
 		),
 		grp("waf",
 			lf(kindBool, "security.waf.enable"),
-			lsel("security.waf.mode", "deny", "detect", "deny"),
-			lf(kindBool, "security.waf.owasp"),
-			lf(kindBool, "security.waf.atomic"),
-			lf(kindCsvList, "security.waf.skipRuleId"),
+			lsel("security.waf.mode", "deny", "detect", "deny").asGlobal(),
+			lf(kindBool, "security.waf.owasp").asGlobal(),
+			lf(kindBool, "security.waf.atomic").asGlobal(),
+			lf(kindCsvList, "security.waf.skipRuleId").asGlobal(),
 			grp("bypass",
 				lf(kindBool, "security.waf.bypass.enable"),
-				lf(kindCsvList, "security.waf.bypass.acl"),
+				lf(kindCsvList, "security.waf.bypass.acl").asGlobal(),
 			),
 		),
 		grp("allow_list",
 			lf(kindBool, "security.allowList.enable"),
-			lf(kindCsvList, "security.allowList.acl"),
+			lf(kindCsvList, "security.allowList.acl").asGlobal(),
 		),
 		grp("deny_list",
 			lf(kindBool, "security.denyList.enable"),
 			lsel("security.denyList.action", "403", "400", "403", "404"),
-			lf(kindCsvList, "security.denyList.acl"),
+			lf(kindCsvList, "security.denyList.acl").asGlobal(),
 		),
 		grp("ratelimit",
-			lf(kindBool, "security.ratelimit.enable"),
-			lf(kindFloat, "security.ratelimit.clientRate"),
-			lf(kindString, "security.ratelimit.clientCreditLimit"),
-			lf(kindFloat, "security.ratelimit.fetchRate"),
-			lf(kindString, "security.ratelimit.fetchCreditLimit"),
+			lf(kindBool, "security.ratelimit.enable").asGlobal(),
+			lf(kindFloat, "security.ratelimit.clientRate").asGlobal(),
+			lf(kindString, "security.ratelimit.clientCreditLimit").asGlobal(),
+			lf(kindFloat, "security.ratelimit.fetchRate").asGlobal(),
+			lf(kindString, "security.ratelimit.fetchCreditLimit").asGlobal(),
+		),
+		grp("edge_auth",
+			grp("hmac",
+				lf(kindBool, "security.edgeAuth.hmac.enable"),
+				lf(kindInt, "security.edgeAuth.hmac.ttl"),
+				lsel("security.edgeAuth.hmac.tokenLocation", "header", "header", "query"),
+				lf(kindString, "security.edgeAuth.hmac.timestampHeader"),
+				lf(kindString, "security.edgeAuth.hmac.macHeader"),
+				lf(kindString, "security.edgeAuth.hmac.queryParam"),
+			),
+			grp("cat",
+				lf(kindBool, "security.edgeAuth.cat.enable"),
+				lsel("security.edgeAuth.cat.tokenLocation", "header", "header", "query"),
+				lf(kindString, "security.edgeAuth.cat.queryParam"),
+			),
+			lf(kindSecret, "security.edgeAuth.hmacKey").asGlobal(),
+			lf(kindSecret, "security.edgeAuth.catKeyset").asGlobal(),
 		),
 	),
 	grp("optimisation",
@@ -241,7 +268,9 @@ const cdnSettingsDescription = "Wizard (caching/security/routing) configuration.
 	"What the fields mean is documented at https://www.varnish-cdn.com/docs/configuration."
 
 const cdnOverridesDescription = "Custom rules: settings applied only to requests matching the given paths, extensions or origin. " +
-	"The list is declared in full and is applied in order."
+	"The list is declared in full and is applied in order. " +
+	"Settings that apply to the whole service, marked as such in their description, have no effect in an override. " +
+	"Secret settings cannot be used in an override."
 
 // cdnSettingsAttribute builds the typed settings attribute of varnish_cdn_service.
 func cdnSettingsAttribute() schema.SingleNestedAttribute {
@@ -289,6 +318,9 @@ func (f cdnSettingsField) attribute() schema.Attribute {
 	}
 
 	desc := "Wizard setting " + f.wire + "."
+	if f.global {
+		desc += " Applies to the whole service. An override rule for it has no effect."
+	}
 	switch f.kind {
 	case kindBool:
 		return schema.BoolAttribute{Optional: true, Computed: true, Description: desc,
@@ -312,6 +344,12 @@ func (f cdnSettingsField) attribute() schema.Attribute {
 			Description:   desc + " Entries must not contain a comma.",
 			PlanModifiers: keepList,
 		}
+	case kindSecret:
+		return schema.StringAttribute{Optional: true, Computed: true, Sensitive: true,
+			Description: desc + " Stored in state (sensitive). The API never returns it, so drift cannot be detected. " +
+				"It is sent only when the configured value changes, so a secret rotated outside Terraform is not overwritten " +
+				"by an unrelated change. Removing it from the configuration does not clear the stored secret.",
+			PlanModifiers: keepString}
 	case kindNameValueRows:
 		if f.sensitive {
 			desc += " Row values are treated as secrets and hidden from plan output."

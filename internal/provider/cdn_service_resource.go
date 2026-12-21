@@ -6,11 +6,14 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/list"
 	listschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
@@ -21,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -58,6 +62,8 @@ type cdnServiceModel struct {
 	CreatedAt              types.String     `tfsdk:"created_at"`
 	UpdatedAt              types.String     `tfsdk:"updated_at"`
 	Settings               types.Object     `tfsdk:"settings"`
+	Locations              types.Set        `tfsdk:"locations"`
+	LocationState          types.String     `tfsdk:"location_state"`
 	Origins                []cdnOriginModel `tfsdk:"origin"`
 	Domains                []cdnDomainModel `tfsdk:"domain"`
 }
@@ -70,6 +76,20 @@ type cdnOriginModel struct {
 	HostHeader       types.String `tfsdk:"host_header"`
 	IsDefault        types.Bool   `tfsdk:"is_default"`
 	AllowInsecureTLS types.Bool   `tfsdk:"allow_insecure_tls"`
+	BackendType      types.String `tfsdk:"backend_type"`
+	// a pointer: null when the origin has no s3 block
+	S3 *cdnOriginS3Model `tfsdk:"s3"`
+}
+
+type cdnOriginS3Model struct {
+	Bucket              types.String `tfsdk:"bucket"`
+	Region              types.String `tfsdk:"region"`
+	Provider            types.String `tfsdk:"provider"`
+	AccessKeyID         types.String `tfsdk:"access_key_id"`
+	SecretAccessKey     types.String `tfsdk:"secret_access_key"`
+	IndexDocument       types.String `tfsdk:"index_document"`
+	ErrorDocument       types.String `tfsdk:"error_document"`
+	ErrorDocumentMaxAge types.Int64  `tfsdk:"error_document_max_age"`
 }
 
 type cdnDomainModel struct {
@@ -142,6 +162,20 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "Last update timestamp (RFC3339).",
 			},
 			cdnSettingsAttrName: cdnSettingsAttribute(),
+			cdnLocationsAttrName: schema.SetAttribute{
+				Optional:    true,
+				Computed:    true,
+				ElementType: types.StringType,
+				Description: "Names of the locations the service is served from, as listed by the varnish_cdn_locations data source. " +
+					"Choose one region, or one or more countries. Names match case-insensitively. An empty set removes the restriction. " +
+					"Omit it to keep the current choice. APIs without location support report an empty set and reject a non-empty one.",
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+			},
+			cdnLocationStateAttrName: schema.StringAttribute{
+				Computed: true,
+				Description: "Whether the service is served from its chosen locations: settled, migrating or blocked. " +
+					"Null when the API has no location support.",
+			},
 		},
 		Blocks: map[string]schema.Block{
 			"origin": schema.ListNestedBlock{
@@ -158,8 +192,8 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							Description: "Origin hostname or IP.",
 						},
 						"port": schema.Int64Attribute{
-							Required:    true,
-							Description: "Origin port (e.g. 80 or 443).",
+							Optional:    true,
+							Description: "Origin port (e.g. 80 or 443). Required for http origins, not allowed for s3 origins.",
 						},
 						"enable_tls": schema.BoolAttribute{
 							Optional:    true,
@@ -185,6 +219,16 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							Default:     booldefault.StaticBool(false),
 							Description: "Skip origin TLS certificate verification.",
 						},
+						"backend_type": schema.StringAttribute{
+							Optional:    true,
+							Computed:    true,
+							Default:     stringdefault.StaticString(client.OriginBackendHTTP),
+							Validators:  []validator.String{stringvalidator.OneOf(client.OriginBackendHTTP, client.OriginBackendS3)},
+							Description: "Origin type: http, or s3 for an S3 bucket configured in the s3 block.",
+						},
+					},
+					Blocks: map[string]schema.Block{
+						cdnOriginS3AttrName: cdnOriginS3Block(),
 					},
 				},
 			},
@@ -245,6 +289,73 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
+// Copies of the API's validateOriginS3 rules.
+const cdnS3ErrorDocumentMaxAgeMax = 999999999
+
+var (
+	cdnS3IndexDocument = stringvalidator.RegexMatches(regexp.MustCompile(`^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$`),
+		"must be a plain file name, without a slash or a query and not starting with a dot")
+	cdnS3ErrorDocument = stringvalidator.RegexMatches(regexp.MustCompile(`^(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+$`),
+		"must be an absolute path to a file, without a query and not ending in a slash")
+	cdnS3NoCommaOrControl = stringvalidator.RegexMatches(regexp.MustCompile(`^[^\x00-\x1f\x7f,]*$`),
+		"must not contain commas or control characters")
+)
+
+func cdnOriginS3Block() schema.SingleNestedBlock {
+	return schema.SingleNestedBlock{
+		Description: "S3 bucket of an s3 origin. Required when backend_type is s3, not allowed otherwise. " +
+			"The origin's host must be the bucket's virtual-hosted endpoint, starting with \"<bucket>.\", enable_tls must be true, " +
+			"and port, host_header and allow_insecure_tls must be unset.",
+		Attributes: map[string]schema.Attribute{
+			"bucket": schema.StringAttribute{
+				Required:    true,
+				Validators:  []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
+				Description: "Bucket name, in lower case.",
+			},
+			"region": schema.StringAttribute{
+				Required:    true,
+				Validators:  []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
+				Description: "Bucket region, e.g. eu-north-1.",
+			},
+			"provider": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString(client.S3ProviderAWS),
+				Validators:  []validator.String{stringvalidator.OneOf(client.S3ProviderAWS, client.S3ProviderGCP, client.S3ProviderCustom)},
+				Description: "aws, gcp, or custom for another S3-compatible service that uses AWS SigV4 signing.",
+			},
+			"access_key_id": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
+				Description: "Access key id of a private bucket. Set it together with secret_access_key. " +
+					"The API cannot clear credentials: removing both from the configuration keeps the stored key pair.",
+			},
+			"secret_access_key": schema.StringAttribute{
+				Optional:   true,
+				Sensitive:  true,
+				Validators: []validator.String{cdnS3NoCommaOrControl},
+				Description: "Secret access key. Stored in state (sensitive). The API never returns it, so drift cannot be detected. " +
+					"It is sent only when the configured value changes. Removing it from the configuration keeps the stored key.",
+			},
+			"index_document": schema.StringAttribute{
+				Optional:    true,
+				Validators:  []validator.String{cdnS3IndexDocument},
+				Description: "File name served for a directory request, e.g. index.html.",
+			},
+			"error_document": schema.StringAttribute{
+				Optional:    true,
+				Validators:  []validator.String{cdnS3ErrorDocument},
+				Description: "Absolute path of the page served on errors, e.g. /404.html.",
+			},
+			"error_document_max_age": schema.Int64Attribute{
+				Optional:    true,
+				Validators:  []validator.Int64{int64validator.Between(0, cdnS3ErrorDocumentMaxAgeMax)},
+				Description: "Max age in seconds of the error document response. Requires error_document.",
+			},
+		},
+	}
+}
+
 const cdnAnswerTemplateReplaceDesc = "Requires replace unless the prior state has no answer template id (post-import adoption)."
 
 // cdnRequiresReplaceAnswerTemplate forces replacement when the answer template
@@ -273,24 +384,12 @@ func (r *cdnServiceResource) Configure(_ context.Context, req resource.Configure
 // ValidateConfig checks that exactly one origin is the default, as the API requires.
 func (r *cdnServiceResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	r.validateDomains(ctx, req, resp)
+	cdnValidateOverrides(ctx, req.Config, &resp.Diagnostics)
+	cdnValidateLocations(ctx, req.Config, &resp.Diagnostics)
 
-	// read only the origin block: with unknown variables a dynamic block is an
-	// unknown list that []cdnOriginModel cannot hold
-	var list types.List
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("origin"), &list)...)
-	if resp.Diagnostics.HasError() || list.IsNull() || list.IsUnknown() {
-		return
-	}
-	for _, e := range list.Elements() {
-		if e.IsUnknown() {
-			return // origin not yet known; let apply-time validation handle it
-		}
-	}
-
-	var origins []cdnOriginModel
-	resp.Diagnostics.Append(list.ElementsAs(ctx, &origins, false)...)
-	if resp.Diagnostics.HasError() {
-		return
+	origins, ok := cdnOriginList(ctx, req.Config, &resp.Diagnostics)
+	if !ok {
+		return // origin not yet known; let apply-time validation handle it
 	}
 	defaults := 0
 	for _, o := range origins {
@@ -308,6 +407,97 @@ func (r *cdnServiceResource) ValidateConfig(ctx context.Context, req resource.Va
 			fmt.Sprintf("a service must have exactly one origin with is_default = true; found %d", defaults),
 		)
 	}
+
+	for i, o := range origins {
+		for _, problem := range cdnCheckOrigin(o) {
+			resp.Diagnostics.AddAttributeError(path.Root("origin").AtListIndex(i), "Invalid origin", problem)
+		}
+	}
+}
+
+// cdnCheckOrigin applies the API's port and S3 rules to the known values of an origin.
+func cdnCheckOrigin(o cdnOriginModel) []string {
+	if o.BackendType.IsUnknown() {
+		return nil
+	}
+
+	var problems []string
+	if o.BackendType.ValueString() != client.OriginBackendS3 {
+		if o.Port.IsNull() {
+			problems = append(problems, "port is required for an http origin.")
+		}
+		if o.S3 != nil {
+			problems = append(problems, `an s3 block requires backend_type = "s3".`)
+		}
+		return problems
+	}
+
+	if o.S3 == nil {
+		problems = append(problems, `backend_type = "s3" requires an s3 block.`)
+	}
+	if !o.Port.IsNull() && !o.Port.IsUnknown() {
+		problems = append(problems, "an s3 origin must not set port.")
+	}
+	if !o.EnableTLS.IsUnknown() && !o.EnableTLS.ValueBool() {
+		problems = append(problems, "an s3 origin requires enable_tls = true.")
+	}
+	if host, ok := knownString(o.HostHeader); ok && host != "" {
+		problems = append(problems, "an s3 origin must not set host_header.")
+	}
+	if !o.AllowInsecureTLS.IsUnknown() && o.AllowInsecureTLS.ValueBool() {
+		problems = append(problems, "an s3 origin must not set allow_insecure_tls.")
+	}
+	if o.S3 == nil {
+		return problems
+	}
+
+	host, hostOK := knownString(o.Host)
+	bucket, bucketOK := knownString(o.S3.Bucket)
+	if hostOK && bucketOK {
+		// the API lower-cases both, which would show as a change after apply
+		if host != strings.ToLower(host) || bucket != strings.ToLower(bucket) {
+			problems = append(problems, "host and s3 bucket must be in lower case.")
+		}
+		if !strings.HasPrefix(host, bucket+".") {
+			problems = append(problems, fmt.Sprintf("host %q must be the bucket's virtual-hosted endpoint, starting with %q.", host, bucket+"."))
+		}
+	}
+	if !o.S3.SecretAccessKey.IsNull() && o.S3.AccessKeyID.IsNull() {
+		problems = append(problems, "s3 secret_access_key requires access_key_id.")
+	}
+	if !o.S3.ErrorDocumentMaxAge.IsNull() && o.S3.ErrorDocument.IsNull() {
+		problems = append(problems, "s3 error_document_max_age requires error_document.")
+	}
+	return problems
+}
+
+// checkSupport fails before any write when the API lacks S3 origins or
+// locations the plan uses. S3 support needs an existing service, so create
+// (id 0) checks the stored origins after the fact instead.
+func (r *cdnServiceResource) checkSupport(ctx context.Context, id int, origins []client.ServiceOrigin, locations []string) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	if id > 0 && cdnHasS3Origin(origins) {
+		supported, err := r.client.S3Support(ctx, id)
+		if err != nil {
+			diags.AddError("Failed to check S3 origin support", err.Error())
+			return diags
+		}
+		if !supported {
+			diags.AddError("S3 origins not supported", "the API does not support S3 origins: remove the s3 origins from the configuration.")
+			return diags
+		}
+	}
+
+	if len(locations) > 0 {
+		if _, err := r.client.ListLocations(ctx); err != nil {
+			if client.IsNotFound(err) {
+				err = errLocationsUnsupported
+			}
+			diags.AddError(locationsSummary(err, "Failed to check location support"), err.Error())
+		}
+	}
+	return diags
 }
 
 func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -339,12 +529,24 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	plan.WizardAnswerTemplateID = types.Int64Value(int64(templateID))
 
+	locations, ldiags := tfSetToStrings(ctx, plan.Locations)
+	resp.Diagnostics.Append(ldiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	allOrigins := cdnOriginsToAPI(plan.Origins)
+	resp.Diagnostics.Append(r.checkSupport(ctx, 0, allOrigins, locations)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	wizard := client.ServiceWizard{
 		WizardAnswerTemplateID: templateID,
 		Domains:                cdnDomainsToAPI(plan.Domains),
 		// create takes one origin, the rest are set after
-		Origins: []client.ServiceOrigin{allOrigins[cdnDefaultOriginIndex(allOrigins)]},
+		Origins:   []client.ServiceOrigin{allOrigins[cdnDefaultOriginIndex(allOrigins)]},
+		Locations: locations,
 	}
 
 	svc, err := r.client.CreateService(ctx, wizard)
@@ -374,7 +576,7 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 	}
 
-	settings, sdiags := r.applySettings(ctx, svc.ID, configured)
+	settings, sdiags := r.applySettings(ctx, svc.ID, configured, types.ObjectNull(cdnSettingsObjectType().AttrTypes))
 	resp.Diagnostics.Append(sdiags...)
 	if sdiags.HasError() {
 		rollback()
@@ -389,9 +591,24 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 	}
 
+	// an API without location support ignores them in the create payload
+	locs, locErr := r.getLocations(ctx, svc.ID)
+	if locErr == nil && locs == nil && len(locations) > 0 {
+		locErr = errLocationsUnsupported
+	}
+	locationsSet := !plan.Locations.IsNull() && !plan.Locations.IsUnknown()
+	if locErr != nil && locationsSet {
+		fail(locationsSummary(locErr, locationsReadFailed), locErr)
+		return
+	}
+
 	full, err := r.client.GetService(ctx, svc.ID)
 	if err != nil {
 		fail("Failed to read created service", err)
+		return
+	}
+	if err := cdnCheckS3Origins(allOrigins, full.Origins); err != nil {
+		fail("S3 origins not supported", err)
 		return
 	}
 
@@ -399,11 +616,19 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	resp.Diagnostics.Append(diags...)
 	settingsObj, sdiags := cdnSettingsFromAPI(ctx, settings)
 	resp.Diagnostics.Append(sdiags...)
+	state.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, plan.Settings, settingsObj, &resp.Diagnostics)
+	if locErr != nil {
+		resp.Diagnostics.AddWarning(locationsReadFailed, fmt.Sprintf("service %d: %v.", svc.ID, locErr))
+		state.Locations, state.LocationState = types.SetNull(types.StringType), types.StringNull()
+	} else {
+		var d diag.Diagnostics
+		state.Locations, state.LocationState, d = cdnLocationsFromAPI(ctx, plan.Locations, locs)
+		resp.Diagnostics.Append(d...)
+	}
 	if resp.Diagnostics.HasError() {
 		rollback()
 		return
 	}
-	state.Settings = settingsObj
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	resp.Diagnostics.Append(setIDIdentity(ctx, resp.Identity, state.ID)...)
 }
@@ -455,6 +680,7 @@ func (r *cdnServiceResource) read(ctx context.Context, id int, prior cdnServiceM
 	// always read settings so an import gets the full configuration
 	imported := prior.Settings.IsNull()
 	diags.Append(r.refreshSettings(ctx, id, &m, imported)...)
+	diags.Append(r.refreshLocations(ctx, id, &m)...)
 	if diags.HasError() {
 		return nil, diags
 	}
@@ -492,7 +718,7 @@ func (r *cdnServiceResource) refreshSettings(ctx context.Context, id int, state 
 	}
 
 	diags.Append(sdiags...)
-	state.Settings = settingsObj
+	state.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, state.Settings, settingsObj, &diags)
 	return diags
 }
 
@@ -511,8 +737,25 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	if cdnOriginsChanged(state.Origins, plan.Origins) {
-		if err := r.client.SetOrigins(ctx, id, cdnOriginsToAPI(plan.Origins)); err != nil {
+	originsChanged := cdnOriginsChanged(state.Origins, plan.Origins)
+	if originsChanged {
+		resp.Diagnostics.Append(r.checkSupport(ctx, id, cdnOriginsToAPI(plan.Origins), nil)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+
+	// locations first, so a deploy below does not serve from everywhere first
+	located := plan
+	resp.Diagnostics.Append(r.applyLocations(ctx, id, plan, state, &located)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if originsChanged {
+		origins := cdnOriginsToAPI(plan.Origins)
+		cdnOmitUnchangedS3Secrets(origins, state.Origins)
+		if err := r.client.SetOrigins(ctx, id, origins); err != nil {
 			resp.Diagnostics.AddError("Failed to update origins", err.Error())
 			return
 		}
@@ -559,7 +802,7 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 	var settings *client.CDNWizardSettings
 	if !plan.Settings.Equal(state.Settings) {
 		var sdiags diag.Diagnostics
-		settings, sdiags = r.applySettings(ctx, id, config.Settings)
+		settings, sdiags = r.applySettings(ctx, id, config.Settings, state.Settings)
 		resp.Diagnostics.Append(sdiags...)
 		if sdiags.HasError() {
 			return
@@ -571,9 +814,20 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 		resp.Diagnostics.AddError("Failed to read updated service", err.Error())
 		return
 	}
+	if originsChanged {
+		if err := cdnCheckS3Origins(cdnOriginsToAPI(plan.Origins), svc.Origins); err != nil {
+			resp.Diagnostics.AddError("S3 origins not supported", err.Error()+
+				". The API has stored them as http origins: remove the s3 origins from the configuration.")
+			return
+		}
+	}
 
 	newState, diags := cdnServiceAPIToModel(svc, plan)
 	resp.Diagnostics.Append(diags...)
+	newState.Locations, newState.LocationState = located.Locations, located.LocationState
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	cdnKeepPlanned(config, plan, &newState)
 	if settings != nil {
 		settingsObj, sdiags := cdnSettingsFromAPI(ctx, settings)
@@ -584,6 +838,7 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 			if obj, ok := kept.(types.Object); ok {
 				newState.Settings = obj
 			}
+			newState.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, plan.Settings, newState.Settings, &resp.Diagnostics)
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -664,6 +919,8 @@ func cdnServiceAPIToModel(svc *client.Service, prior cdnServiceModel) (cdnServic
 		CreatedAt:              types.StringValue(timeToRFC3339(svc.CreatedAt)),
 		UpdatedAt:              types.StringValue(timeToRFC3339(svc.UpdatedAt)),
 		Settings:               prior.Settings,
+		Locations:              prior.Locations,
+		LocationState:          prior.LocationState,
 		Origins:                cdnOrderedOrigins(prior.Origins, svc.Origins),
 		Domains:                cdnOrderedDomains(prior.Domains, svc.Domains),
 	}
@@ -680,8 +937,9 @@ func cdnAnswerTemplateID(svc *client.Service, prior types.Int64) types.Int64 {
 }
 
 // applySettings merges the configured settings onto the current document and
-// writes it. Nothing is written when unchanged, to avoid a redeploy.
-func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configured types.Object) (*client.CDNWizardSettings, diag.Diagnostics) {
+// writes it. Nothing is written when unchanged, to avoid a redeploy. Secrets
+// equal to prior, the state settings, are not sent.
+func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configured, prior types.Object) (*client.CDNWizardSettings, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	live, err := r.client.GetWizardSettings(ctx, id)
@@ -692,6 +950,7 @@ func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configur
 
 	overlay, d := cdnSettingsOverlay(ctx, configured)
 	diags.Append(d...)
+	cdnDropUnchangedSecrets(ctx, overlay.settings, prior, &diags)
 	if diags.HasError() {
 		return nil, diags
 	}

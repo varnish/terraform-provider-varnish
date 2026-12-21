@@ -29,6 +29,26 @@ func (c *Client) GetService(ctx context.Context, id int) (*Service, error) {
 	return &svc, nil
 }
 
+// originKeys keeps the raw keys of each origin, to see which fields the API sends.
+type originKeys struct {
+	Origins []map[string]json.RawMessage `json:"origins"`
+}
+
+// S3Support reports whether the API supports S3 origins, read from an existing
+// service: only those APIs send backendType on origins. A service without
+// origins cannot tell, and reports true.
+func (c *Client) S3Support(ctx context.Context, serviceID int) (bool, error) {
+	var svc originKeys
+	if err := c.do(ctx, http.MethodGet, servicePath(strconv.Itoa(serviceID)), nil, &svc); err != nil {
+		return false, err
+	}
+	for _, o := range svc.Origins {
+		_, ok := o["backendType"]
+		return ok, nil
+	}
+	return true, nil
+}
+
 // ListServices returns all services for the token's organization.
 func (c *Client) ListServices(ctx context.Context) ([]Service, error) {
 	var svcs []Service
@@ -76,6 +96,37 @@ func (c *Client) Undeploy(ctx context.Context, id int) error {
 func (c *Client) VerifyDNS(ctx context.Context, id int) ([]DNSSettings, error) {
 	var out []DNSSettings
 	if err := c.do(ctx, http.MethodGet, serviceVerifyDNSPath(strconv.Itoa(id)), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetServiceLocations reads the locations chosen for a service. Servers without
+// location support answer 404.
+func (c *Client) GetServiceLocations(ctx context.Context, id int) (*ServiceLocations, error) {
+	var out ServiceLocations
+	if err := c.do(ctx, http.MethodGet, serviceLocationsPath(strconv.Itoa(id)), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SetServiceLocations replaces the locations of a service. An empty list removes the restriction.
+func (c *Client) SetServiceLocations(ctx context.Context, id int, names []string) (*ServiceLocations, error) {
+	if names == nil {
+		names = []string{}
+	}
+	var out ServiceLocations
+	if err := c.do(ctx, http.MethodPut, serviceLocationsPath(strconv.Itoa(id)), serviceLocationsRequest{Locations: names}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListLocations returns the locations a service can choose.
+func (c *Client) ListLocations(ctx context.Context) ([]LocationRef, error) {
+	var out []LocationRef
+	if err := c.do(ctx, http.MethodGet, locationsPath(), nil, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

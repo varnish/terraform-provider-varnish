@@ -4,6 +4,8 @@
 package provider
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -20,6 +22,7 @@ func origin(name, host string, def bool) cdnOriginModel {
 		HostHeader:       types.StringValue(""),
 		IsDefault:        types.BoolValue(def),
 		AllowInsecureTLS: types.BoolValue(false),
+		BackendType:      types.StringValue(client.OriginBackendHTTP),
 	}
 }
 
@@ -265,5 +268,194 @@ func TestDiffDomains_UnknownCertKeepsState(t *testing.T) {
 	}
 	if !got.toUpdate[0].plan.CertID.Equal(types.Int64Value(5)) {
 		t.Errorf("cert_id = %v, want the one in state", got.toUpdate[0].plan.CertID)
+	}
+}
+
+func s3Origin(secret string) cdnOriginModel {
+	o := origin("bucket", "assets.s3.eu-north-1.amazonaws.com", false)
+	o.Port = types.Int64Null()
+	o.EnableTLS = types.BoolValue(true)
+	o.BackendType = types.StringValue(client.OriginBackendS3)
+	o.S3 = &cdnOriginS3Model{
+		Bucket:              types.StringValue("assets"),
+		Region:              types.StringValue("eu-north-1"),
+		Provider:            types.StringValue(client.S3ProviderAWS),
+		AccessKeyID:         types.StringValue("AKID"),
+		SecretAccessKey:     nullIfEmpty(secret),
+		IndexDocument:       types.StringValue("index.html"),
+		ErrorDocument:       types.StringValue("/404.html"),
+		ErrorDocumentMaxAge: types.Int64Value(0),
+	}
+	return o
+}
+
+// An S3 origin survives a write and a read, and the secret the API never
+// returns is kept from state.
+func TestOriginS3RoundTrip(t *testing.T) {
+	planned := s3Origin("s3cret")
+
+	sent := cdnOriginToAPI(planned)
+	if sent.BackendType != client.OriginBackendS3 || sent.S3 == nil || sent.S3.SecretAccessKey != "s3cret" ||
+		sent.S3.ErrorDocumentMaxAge == nil || *sent.S3.ErrorDocumentMaxAge != 0 || sent.Port != 0 {
+		t.Fatalf("sent = %+v %+v", sent, sent.S3)
+	}
+
+	// what a GET returns: the secret scrubbed
+	read := sent
+	s3 := *sent.S3
+	s3.SecretAccessKey = ""
+	read.S3 = &s3
+
+	got := cdnOrderedOrigins([]cdnOriginModel{planned}, []client.ServiceOrigin{read})
+	if len(got) != 1 || !reflect.DeepEqual(got[0], planned) {
+		t.Errorf("read back %+v %+v, want %+v %+v", got[0], got[0].S3, planned, planned.S3)
+	}
+
+	// import: no state to take the secret from
+	imported := cdnOrderedOrigins(nil, []client.ServiceOrigin{read})
+	if !imported[0].S3.SecretAccessKey.IsNull() || imported[0].S3.AccessKeyID.ValueString() != "AKID" {
+		t.Errorf("imported s3 = %+v", imported[0].S3)
+	}
+
+	// an access key id the config leaves out stays unmanaged
+	unmanaged := s3Origin("")
+	unmanaged.S3.AccessKeyID = types.StringNull()
+	got = cdnOrderedOrigins([]cdnOriginModel{unmanaged}, []client.ServiceOrigin{read})
+	if !got[0].S3.AccessKeyID.IsNull() {
+		t.Errorf("access_key_id = %v, want null", got[0].S3.AccessKeyID)
+	}
+}
+
+// A 0.2.0 http origin, read from an API that may not send backendType, keeps its shape.
+func TestOriginLegacyHTTP(t *testing.T) {
+	legacy := origin("o", "origin.example.com", true)
+	legacy.Port = types.Int64Value(443)
+	legacy.BackendType = types.StringNull()
+
+	for _, backendType := range []string{"", client.OriginBackendHTTP} {
+		server := []client.ServiceOrigin{{Name: "o", Host: "origin.example.com", Port: 443, IsDefault: true, BackendType: backendType}}
+		got := cdnOrderedOrigins([]cdnOriginModel{legacy}, server)
+		if got[0].BackendType.ValueString() != client.OriginBackendHTTP || got[0].S3 != nil || got[0].Port.ValueInt64() != 443 {
+			t.Errorf("backendType %q: origin = %+v", backendType, got[0])
+		}
+		if cdnOriginsChanged([]cdnOriginModel{legacy}, got) {
+			t.Errorf("backendType %q: a refresh of a legacy origin must not count as an origin change", backendType)
+		}
+	}
+
+	if sent := cdnOriginToAPI(legacy); sent.BackendType != "" || sent.S3 != nil {
+		t.Errorf("an http origin must be sent without backendType and s3: %+v", sent)
+	}
+}
+
+func TestOriginsChangedS3(t *testing.T) {
+	a, b := s3Origin("x"), s3Origin("x")
+	if cdnOriginsChanged([]cdnOriginModel{a}, []cdnOriginModel{b}) {
+		t.Error("equal S3 origins in separate structs must not count as changed")
+	}
+	b.S3.Region = types.StringValue("eu-west-1")
+	if !cdnOriginsChanged([]cdnOriginModel{a}, []cdnOriginModel{b}) {
+		t.Error("a region change must count as changed")
+	}
+}
+
+func TestCheckOrigin(t *testing.T) {
+	httpNoPort := origin("o", "h", true)
+	httpNoPort.Port = types.Int64Null()
+	httpWithS3 := origin("o", "h", true)
+	httpWithS3.S3 = s3Origin("").S3
+	s3NoBlock := s3Origin("")
+	s3NoBlock.S3 = nil
+	s3Port := s3Origin("")
+	s3Port.Port = types.Int64Value(443)
+	s3NoTLS := s3Origin("")
+	s3NoTLS.EnableTLS = types.BoolValue(false)
+	s3Upper := s3Origin("")
+	s3Upper.S3.Bucket = types.StringValue("Assets")
+	s3Upper.Host = types.StringValue("Assets.s3.eu-north-1.amazonaws.com")
+	s3WrongHost := s3Origin("")
+	s3WrongHost.Host = types.StringValue("other.s3.eu-north-1.amazonaws.com")
+	s3SecretOnly := s3Origin("x")
+	s3SecretOnly.S3.AccessKeyID = types.StringNull()
+	unknownType := httpNoPort
+	unknownType.BackendType = types.StringUnknown()
+	s3MaxAgeOnly := s3Origin("x")
+	s3MaxAgeOnly.S3.ErrorDocument = types.StringNull()
+
+	cases := map[string]struct {
+		o    cdnOriginModel
+		want string
+	}{
+		"http":            {origin("o", "h", true), ""},
+		"http no port":    {httpNoPort, "port is required"},
+		"http with s3":    {httpWithS3, "requires backend_type"},
+		"s3":              {s3Origin("x"), ""},
+		"s3 no block":     {s3NoBlock, "requires an s3 block"},
+		"s3 port":         {s3Port, "must not set port"},
+		"s3 no tls":       {s3NoTLS, "enable_tls"},
+		"s3 upper case":   {s3Upper, "lower case"},
+		"s3 wrong host":   {s3WrongHost, "virtual-hosted"},
+		"s3 secret only":  {s3SecretOnly, "requires access_key_id"},
+		"unknown backend": {unknownType, ""},
+		"s3 max age only": {s3MaxAgeOnly, "requires error_document"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			problems := strings.Join(cdnCheckOrigin(c.o), " ")
+			if c.want == "" && problems != "" {
+				t.Errorf("unexpected problems: %s", problems)
+			}
+			if !strings.Contains(problems, c.want) {
+				t.Errorf("problems %q do not mention %q", problems, c.want)
+			}
+		})
+	}
+}
+
+// An API without S3 support stores an S3 origin as http.
+func TestCheckS3Origins(t *testing.T) {
+	planned := cdnOriginsToAPI([]cdnOriginModel{origin("o", "h", true), s3Origin("x")})
+
+	stored := cdnOriginsToAPI([]cdnOriginModel{origin("o", "h", true), s3Origin("")})
+	if err := cdnCheckS3Origins(planned, stored); err != nil {
+		t.Errorf("stored as S3: %v", err)
+	}
+
+	stored[1].BackendType, stored[1].S3 = "", nil
+	err := cdnCheckS3Origins(planned, stored)
+	if err == nil || !strings.Contains(err.Error(), `"bucket"`) {
+		t.Errorf("stored as http: err = %v, want one naming the origin", err)
+	}
+}
+
+// An unchanged secret is left out only when the API can restore it: the
+// access key id must be unchanged or unset, else the API wants the pair.
+func TestOmitUnchangedS3Secrets(t *testing.T) {
+	state := []cdnOriginModel{s3Origin("S1")}
+	rotated := s3Origin("S1")
+	rotated.S3.AccessKeyID = types.StringValue("K2")
+
+	cases := map[string]struct {
+		planned    cdnOriginModel
+		state      []cdnOriginModel
+		wantSecret string
+	}{
+		"unchanged":        {s3Origin("S1"), state, ""},
+		"new secret":       {s3Origin("S2"), state, "S2"},
+		"key id unmanaged": {func() cdnOriginModel { o := s3Origin("S1"); o.S3.AccessKeyID = types.StringNull(); return o }(), state, ""},
+		// (a) keys rotated outside Terraform: state has K2 after refresh, config goes back to AKID
+		"rotated outside": {s3Origin("S1"), []cdnOriginModel{rotated}, "S1"},
+		// (b) the config changes the key id but keeps the secret text
+		"new key id":      {rotated, state, "S1"},
+		"no state origin": {s3Origin("S1"), nil, "S1"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			origins := cdnOriginsToAPI([]cdnOriginModel{c.planned})
+			cdnOmitUnchangedS3Secrets(origins, c.state)
+			if got := origins[0].S3.SecretAccessKey; got != c.wantSecret {
+				t.Errorf("sent secret = %q, want %q", got, c.wantSecret)
+			}
+		})
 	}
 }

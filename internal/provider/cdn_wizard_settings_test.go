@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
@@ -27,6 +28,7 @@ const wizardDefaultSettings = `{
   "settings": {
     "general.allowMethods": ["GET","HEAD","POST","PUT","PATCH","DELETE","CONNECT","OPTIONS","TRACE"],
     "general.uncacheable": false,
+    "general.debugMode": "disable",
     "general.enableCacheableTTLOverride": true,
     "general.cacheableTTLOverride": "10m",
     "general.enableErrorCodeTTLOverride": true,
@@ -95,6 +97,17 @@ const wizardDefaultSettings = `{
     "security.ratelimit.clientCreditLimit": "1m",
     "security.ratelimit.fetchRate": 1,
     "security.ratelimit.fetchCreditLimit": "1m",
+    "security.edgeAuth.hmac.enable": false,
+    "security.edgeAuth.hmac.ttl": 60,
+    "security.edgeAuth.hmac.tokenLocation": "header",
+    "security.edgeAuth.hmac.timestampHeader": "timestamp",
+    "security.edgeAuth.hmac.macHeader": "mac",
+    "security.edgeAuth.hmac.queryParam": "verify",
+    "security.edgeAuth.cat.enable": false,
+    "security.edgeAuth.cat.tokenLocation": "header",
+    "security.edgeAuth.cat.queryParam": "CAT",
+    "security.edgeAuth.hmacKey": "",
+    "security.edgeAuth.catKeyset": "",
     "optimisation.imageopt.webp": true,
     "optimisation.imageopt.quality": 80,
     "optimisation.imageopt.imagetrans.enable": false,
@@ -552,10 +565,12 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 	var wizardIDs []string
 	wizardTypes := map[string]string{}
 	wizardOptions := map[string][]string{}
+	wizardGlobal := map[string]bool{}
 	var collect func(f wizardJSONField)
 	collect = func(f wizardJSONField) {
 		wizardIDs = append(wizardIDs, f.StringID)
 		wizardTypes[f.StringID] = f.Type
+		wizardGlobal[f.StringID] = f.Global
 		if f.Type == "select" {
 			opts := make([]string, len(f.ValueOptions))
 			for i, o := range f.ValueOptions {
@@ -608,6 +623,13 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 		}
 	}
 
+	// the API drops global fields from override rules, so ValidateConfig must know them all
+	for _, f := range cdnSettingsLeaves() {
+		if f.global != wizardGlobal[f.wire] {
+			t.Errorf("%s is global = %v in the wizard but %v in the schema", f.wire, wizardGlobal[f.wire], f.global)
+		}
+	}
+
 	// The fixture the other tests use must be the same document the server sends.
 	fixture := defaultSettings(t)
 	var fixtureIDs []string
@@ -623,6 +645,7 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 type wizardJSONField struct {
 	StringID     string `json:"stringId"`
 	Type         string `json:"type"`
+	Global       bool   `json:"global"`
 	ValueOptions []struct {
 		Value string `json:"value"`
 	} `json:"valueOptions"`
@@ -641,6 +664,7 @@ var kindForWizardType = map[string]cdnSettingsKind{
 	"country-select": kindStringList,
 	"csv":            kindCsvList,
 	"multi-array":    kindNameValueRows,
+	"secret":         kindSecret,
 }
 
 // schemaKinds indexes the schema's leaf kinds by string id.
@@ -758,5 +782,129 @@ func TestSelectAcceptsLegacyValues(t *testing.T) {
 	}
 	if !strings.Contains(attr.Description, "allowList") {
 		t.Errorf("description does not mention the old spelling: %s", attr.Description)
+	}
+}
+
+// v27 fields, absent on services still on wizard v26.
+var wizardV27Keys = []string{
+	"general.debugMode",
+	"security.edgeAuth.hmac.enable",
+	"security.edgeAuth.hmac.ttl",
+	"security.edgeAuth.hmac.tokenLocation",
+	"security.edgeAuth.hmac.timestampHeader",
+	"security.edgeAuth.hmac.macHeader",
+	"security.edgeAuth.hmac.queryParam",
+	"security.edgeAuth.cat.enable",
+	"security.edgeAuth.cat.tokenLocation",
+	"security.edgeAuth.cat.queryParam",
+	wireHMACKey,
+	"security.edgeAuth.catKeyset",
+}
+
+const wireHMACKey = "security.edgeAuth.hmacKey"
+
+// A service on the previous wizard version only gets the older version warning.
+func TestSettingsFromAPI_OlderWizardVersion(t *testing.T) {
+	env := defaultSettings(t)
+	for _, k := range wizardV27Keys {
+		delete(env.Settings, k)
+	}
+
+	obj, diags := cdnSettingsFromAPI(context.Background(), env)
+	if diags.HasError() || obj.IsNull() {
+		t.Fatalf("want a settings object and no error, got %v", diags)
+	}
+	if len(diags.Warnings()) != 1 || diags.Warnings()[0].Summary() != "Older wizard version" {
+		t.Fatalf("want only the older wizard version warning, got %v", diags.Warnings())
+	}
+	if !objectAt(t, obj, "security", "edge_auth", "hmac_key").IsNull() {
+		t.Error("a secret the wizard version lacks must be null")
+	}
+}
+
+// The API reads secrets back as "", so state keeps the prior value.
+func TestSettingsSecretKeepsPrior(t *testing.T) {
+	ctx := context.Background()
+	hmacPath := []string{"security", "edge_auth", "hmac_key"}
+
+	applied, diags := cdnSettingsFromAPI(ctx, defaultSettings(t))
+	if diags.HasError() {
+		t.Fatalf("cdnSettingsFromAPI: %v", diags.Errors())
+	}
+	if got := objectAt(t, applied, hmacPath...); !got.Equal(types.StringValue("")) {
+		t.Fatalf("hmac_key read as %v, want \"\"", got)
+	}
+	prior := settingsWith(t, map[string]any{wireHMACKey: "k1"})
+
+	got := cdnKeepSecrets(ctx, cdnSettingsTree, prior, applied, &diags)
+	if diags.HasError() {
+		t.Fatalf("cdnKeepSecrets: %v", diags.Errors())
+	}
+	if v := objectAt(t, got, hmacPath...); !v.Equal(types.StringValue("k1")) {
+		t.Errorf("hmac_key = %v, want the prior k1", v)
+	}
+	if v := objectAt(t, got, "security", "edge_auth", "cat_keyset"); !v.Equal(types.StringValue("")) {
+		t.Errorf("cat_keyset = %v, want \"\"", v)
+	}
+	if !objectAt(t, got, "general", "uncacheable").Equal(objectAt(t, applied, "general", "uncacheable")) {
+		t.Error("a non-secret leaf must keep its applied value")
+	}
+
+	// import: nothing to keep
+	if got := cdnKeepSecrets(ctx, cdnSettingsTree, types.ObjectNull(cdnSettingsObjectType().AttrTypes), applied, &diags); !got.Equal(applied) {
+		t.Error("a null prior must leave the applied settings as they are")
+	}
+
+	// a configured secret goes out in the overlay
+	overlay, diags := cdnSettingsOverlay(ctx, hclSettings(t, wireHMACKey, types.StringValue("k2")))
+	if diags.HasError() || overlay.settings[wireHMACKey] != "k2" {
+		t.Errorf("overlay = %v, %v; want hmac key k2", overlay.settings, diags)
+	}
+
+	if !leafAttribute(t, wireHMACKey).IsSensitive() {
+		t.Error("hmac_key must be sensitive")
+	}
+}
+
+// Override rules for secrets are rejected. Rules for global settings only warn,
+// since older APIs keep them and 0.2.0 configs must still plan.
+func TestValidateOverrides_RejectsGlobalFields(t *testing.T) {
+	ctx := context.Background()
+	r := &cdnServiceResource{}
+
+	for id, want := range map[string]struct{ err, warn bool }{
+		"general.uncacheable": {},
+		"security.waf.mode":   {warn: true},
+		"general.debugMode":   {warn: true},
+		wireHMACKey:           {err: true},
+	} {
+		t.Run(id, func(t *testing.T) {
+			env := defaultSettings(t)
+			env.Overrides = []client.CDNWizardOverride{{
+				Name:  "images",
+				Paths: []string{"/img"},
+				Rules: []client.CDNWizardRule{{StringId: id, Value: json.RawMessage(`"x"`)}},
+			}}
+			settings, diags := cdnSettingsFromAPI(ctx, env)
+			if diags.HasError() {
+				t.Fatalf("cdnSettingsFromAPI: %v", diags.Errors())
+			}
+
+			config := tfsdk.Config(planOf(t, r, serviceConfigOf(settings)))
+			cdnValidateOverrides(ctx, config, &diags)
+			wantErr := want.err
+			if diags.HasError() != wantErr {
+				t.Fatalf("error = %v, want %v", diags.Errors(), wantErr)
+			}
+			if got := diags.WarningsCount() > 0; got != want.warn {
+				t.Fatalf("warning = %v, want %v", diags.Warnings(), want.warn)
+			}
+			if want.warn && !strings.Contains(diags.Warnings()[0].Detail(), id) {
+				t.Errorf("warning does not name the setting: %s", diags.Warnings()[0].Detail())
+			}
+			if wantErr && !strings.Contains(diags.Errors()[0].Detail(), id) {
+				t.Errorf("error does not name the setting: %s", diags.Errors()[0].Detail())
+			}
+		})
 	}
 }

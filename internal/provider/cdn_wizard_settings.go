@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
@@ -238,10 +241,19 @@ func keyList(keys []string) string {
 // cdnSettingsWireKeys returns every wizard string id the schema covers.
 func cdnSettingsWireKeys() []string {
 	var out []string
+	for _, f := range cdnSettingsLeaves() {
+		out = append(out, f.wire)
+	}
+	return out
+}
+
+// cdnSettingsLeaves returns every leaf of the settings tree.
+func cdnSettingsLeaves() []cdnSettingsField {
+	var out []cdnSettingsField
 	var walk func(f cdnSettingsField)
 	walk = func(f cdnSettingsField) {
 		if f.children == nil {
-			out = append(out, f.wire)
+			out = append(out, f)
 			return
 		}
 		for _, c := range f.children {
@@ -252,6 +264,102 @@ func cdnSettingsWireKeys() []string {
 		walk(f)
 	}
 	return out
+}
+
+// cdnOverrideBlocked maps the string ids newer APIs drop from override rules to
+// whether the setting is a secret.
+func cdnOverrideBlocked() map[string]bool {
+	out := map[string]bool{}
+	for _, f := range cdnSettingsLeaves() {
+		if f.global || f.kind == kindSecret {
+			out[f.wire] = f.kind == kindSecret
+		}
+	}
+	return out
+}
+
+// cdnValidateOverrides rejects override rules for secrets and warns on rules for
+// global settings. Older APIs keep the latter, so 0.2.0 configs must still plan.
+func cdnValidateOverrides(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) {
+	at := path.Root(cdnSettingsAttrName).AtName(cdnOverridesAttrName)
+	var overrides types.List
+	diags.Append(config.GetAttribute(ctx, at, &overrides)...)
+	if diags.HasError() || overrides.IsNull() || overrides.IsUnknown() {
+		return
+	}
+
+	blocked := cdnOverrideBlocked()
+	for i, e := range overrides.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		rules, ok := obj.Attributes()["rules"].(types.Set)
+		if !ok || rules.IsNull() || rules.IsUnknown() {
+			continue
+		}
+		for _, r := range rules.Elements() {
+			rule, ok := r.(types.Object)
+			if !ok || rule.IsNull() || rule.IsUnknown() {
+				continue
+			}
+			id, ok := knownString(rule.Attributes()["string_id"])
+			secret, blockedID := blocked[id]
+			if !ok || !blockedID {
+				continue
+			}
+			rulesPath := at.AtListIndex(i).AtName("rules")
+			if secret {
+				diags.AddAttributeError(rulesPath, "Setting not allowed in an override",
+					fmt.Sprintf("%s is a secret and cannot be used in an override rule. Set it in settings instead.", id))
+				continue
+			}
+			diags.AddAttributeWarning(rulesPath, "Override rule has no effect",
+				fmt.Sprintf("%s applies to the whole service, so an override rule for it has no effect. "+
+					"Newer API versions drop the rule, which makes the apply fail with an inconsistent result. "+
+					"Remove the rule and set it in settings instead.", id))
+		}
+	}
+}
+
+// cdnDropUnchangedSecrets removes secrets equal to their prior value from the
+// overlay. The API then keeps the stored secret, which may have been rotated
+// outside Terraform since prior was recorded.
+func cdnDropUnchangedSecrets(ctx context.Context, overlay map[string]any, prior types.Object, diags *diag.Diagnostics) {
+	stored, d := cdnSettingsOverlay(ctx, prior)
+	diags.Append(d...)
+	for _, f := range cdnSettingsLeaves() {
+		if v, ok := overlay[f.wire]; ok && f.kind == kindSecret && v == stored.settings[f.wire] {
+			delete(overlay, f.wire)
+		}
+	}
+}
+
+// cdnKeepSecrets fills secret leaves, which the API reads back as "", from prior.
+func cdnKeepSecrets(ctx context.Context, fields []cdnSettingsField, prior, applied types.Object, diags *diag.Diagnostics) types.Object {
+	if prior.IsNull() || prior.IsUnknown() || applied.IsNull() || applied.IsUnknown() {
+		return applied
+	}
+
+	attrs := maps.Clone(applied.Attributes())
+	for _, f := range fields {
+		p, a := prior.Attributes()[f.name], attrs[f.name]
+		if f.children != nil {
+			po, pok := p.(types.Object)
+			ao, aok := a.(types.Object)
+			if pok && aok {
+				attrs[f.name] = cdnKeepSecrets(ctx, f.children, po, ao, diags)
+			}
+			continue
+		}
+		if f.kind == kindSecret && a != nil && a.Equal(types.StringValue("")) && p != nil && !p.IsNull() && !p.IsUnknown() {
+			attrs[f.name] = p
+		}
+	}
+
+	obj, d := types.ObjectValue(applied.AttributeTypes(ctx), attrs)
+	diags.Append(d...)
+	return obj
 }
 
 func cdnFieldFromAPI(ctx context.Context, f cdnSettingsField, settings map[string]any, diags *diag.Diagnostics) attr.Value {

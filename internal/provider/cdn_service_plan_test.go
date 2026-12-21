@@ -268,6 +268,7 @@ func serviceState(settings types.Object) cdnServiceModel {
 	m, _ := cdnServiceAPIToModel(&svc, cdnServiceModel{
 		WizardAnswerTemplateID: types.Int64Value(3),
 		Settings:               settings,
+		Locations:              types.SetValueMust(types.StringType, []attr.Value{}),
 	})
 	return m
 }
@@ -285,6 +286,7 @@ func serviceConfigOf(settings types.Object) cdnServiceModel {
 		CreatedAt:              types.StringNull(),
 		UpdatedAt:              types.StringNull(),
 		Settings:               settings,
+		Locations:              types.SetNull(types.StringType),
 		Origins:                s.Origins,
 		Domains:                []cdnDomainModel{cfgDom("www.example.com")},
 	}

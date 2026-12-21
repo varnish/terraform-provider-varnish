@@ -144,7 +144,7 @@ func TestApplySettings_SkipsWriteWhenUnchanged(t *testing.T) {
 		settingsObjectWith(t, "general.uncacheable", types.BoolValue(false)),
 	} {
 		methods = nil
-		if _, diags := r.applySettings(context.Background(), 7, obj); diags.HasError() {
+		if _, diags := r.applySettings(context.Background(), 7, obj, types.ObjectNull(cdnSettingsObjectType().AttrTypes)); diags.HasError() {
 			t.Fatalf("applySettings: %v", diags.Errors())
 		}
 		if want := []string{http.MethodGet}; !slices.Equal(methods, want) {
@@ -165,7 +165,7 @@ func TestApplySettings_RejectsMissingSetting(t *testing.T) {
 	r := &cdnServiceResource{client: client.New(client.Config{Endpoint: srv.URL, AccessToken: "test-token"})}
 
 	obj := settingsObjectWith(t, "general.urlRewrite", types.StringValue("/new"))
-	_, diags := r.applySettings(context.Background(), 7, obj)
+	_, diags := r.applySettings(context.Background(), 7, obj, types.ObjectNull(cdnSettingsObjectType().AttrTypes))
 	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "general.urlRewrite") {
 		t.Fatalf("want an error naming general.urlRewrite, got %v", diags)
 	}
@@ -181,7 +181,7 @@ func TestApplySettings_WritesFullDocument(t *testing.T) {
 	r := &cdnServiceResource{client: client.New(client.Config{Endpoint: srv.URL, AccessToken: "test-token"})}
 
 	obj := settingsObjectWith(t, "general.uncacheable", types.BoolValue(true))
-	if _, diags := r.applySettings(context.Background(), 7, obj); diags.HasError() {
+	if _, diags := r.applySettings(context.Background(), 7, obj, types.ObjectNull(cdnSettingsObjectType().AttrTypes)); diags.HasError() {
 		t.Fatalf("applySettings: %v", diags.Errors())
 	}
 
@@ -224,6 +224,7 @@ func originValue(t *testing.T, list tftypes.List, name string, isDefault bool) t
 		vals[n] = tftypes.NewValue(at, nil)
 	}
 	vals["name"] = tftypes.NewValue(tftypes.String, name)
+	vals["port"] = tftypes.NewValue(tftypes.Number, 443)
 	vals["is_default"] = tftypes.NewValue(tftypes.Bool, isDefault)
 	return tftypes.NewValue(elem, vals)
 }

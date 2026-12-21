@@ -9,16 +9,17 @@ import (
 
 // URL segments of the REST API.
 const (
-	apiBase     = "/api"
-	apiVersion  = "v1"
-	accountBase = "accounts"
-	authBase    = "auth"
-	domainBase  = "domains"
-	orgBase     = "orgs"
-	roleBase    = "roles"
-	serviceBase = "services"
-	sessionBase = "sessions"
-	wizardBase  = "wizards"
+	apiBase      = "/api"
+	apiVersion   = "v1"
+	accountBase  = "accounts"
+	authBase     = "auth"
+	domainBase   = "domains"
+	locationBase = "locations"
+	orgBase      = "orgs"
+	roleBase     = "roles"
+	serviceBase  = "services"
+	sessionBase  = "sessions"
+	wizardBase   = "wizards"
 )
 
 // apiPath joins the API base and version with segments. Callers pass their
