@@ -572,11 +572,13 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 	wizardTypes := map[string]string{}
 	wizardOptions := map[string][]string{}
 	wizardGlobal := map[string]bool{}
+	wizardDocs := map[string]string{}
 	var collect func(f wizardJSONField)
 	collect = func(f wizardJSONField) {
 		wizardIDs = append(wizardIDs, f.StringID)
 		wizardTypes[f.StringID] = f.Type
 		wizardGlobal[f.StringID] = f.Global
+		wizardDocs[f.StringID] = f.Docs
 		if f.Type == "select" {
 			opts := make([]string, len(f.ValueOptions))
 			for i, o := range f.ValueOptions {
@@ -642,6 +644,29 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 		}
 	}
 
+	// every leaf explains itself and links the page the wizard links
+	for _, f := range cdnSettingsLeaves() {
+		if f.about == "" {
+			t.Errorf("%s has no description", f.wire)
+		}
+		docs := ""
+		if f.docs != "" {
+			docs = cdnDocsPath + f.docs
+		}
+		if docs != wizardDocs[f.wire] {
+			t.Errorf("%s links docs %q in the schema, want %q", f.wire, docs, wizardDocs[f.wire])
+		}
+	}
+
+	resp := &resource.SchemaResponse{}
+	(&cdnServiceResource{}).Schema(context.Background(), resource.SchemaRequest{}, resp)
+	for wire, s := range cdnWizardSecrets(cdnServiceModel{}) {
+		desc := resp.Schema.Attributes[s.attr].GetDescription()
+		if !strings.HasSuffix(desc, " See "+cdnDocsHost+wizardDocs[wire]) {
+			t.Errorf("%s description %q does not link the wizard docs %q", s.attr, desc, wizardDocs[wire])
+		}
+	}
+
 	// The fixture the other tests use must be the same document the server sends.
 	fixture := defaultSettings(t)
 	var fixtureIDs []string
@@ -658,6 +683,7 @@ type wizardJSONField struct {
 	StringID     string `json:"stringId"`
 	Type         string `json:"type"`
 	Global       bool   `json:"global"`
+	Docs         string `json:"docs"`
 	ValueOptions []struct {
 		Value string `json:"value"`
 	} `json:"valueOptions"`

@@ -185,9 +185,12 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"blocked: a chosen location has no capacity, so the service stays where it was until you choose another location. " +
 					"Null when the API has no location support.",
 			},
-			cdnHMACKeyAttrName:                        cdnWizardSecretAttribute(cdnHMACKeyAttrName, wireHMACKey),
-			cdnHMACKeyAttrName + cdnWOVersionSuffix:   cdnWOVersionAttribute(cdnHMACKeyAttrName),
-			cdnCatKeysetAttrName:                      cdnWizardSecretAttribute(cdnCatKeysetAttrName, wireCatKeyset),
+			cdnHMACKeyAttrName: cdnWizardSecretAttribute(cdnHMACKeyAttrName, wireHMACKey,
+				"Shared secret your application signs URLs with. After a change the previous key also stays valid, "+
+					"so URLs signed with it keep working.", "security#hmac-tokens"),
+			cdnHMACKeyAttrName + cdnWOVersionSuffix: cdnWOVersionAttribute(cdnHMACKeyAttrName),
+			cdnCatKeysetAttrName: cdnWizardSecretAttribute(cdnCatKeysetAttrName, wireCatKeyset,
+				"COSE key set that verifies Common Access Tokens, base64url encoded.", "security#common-access-tokens"),
 			cdnCatKeysetAttrName + cdnWOVersionSuffix: cdnWOVersionAttribute(cdnCatKeysetAttrName),
 		},
 		Blocks: map[string]schema.Block{
@@ -342,14 +345,15 @@ const (
 	cdnWriteOnlyNote = "Write-only: not stored in state, needs Terraform 1.11+ or OpenTofu 1.11+. The API never returns it."
 )
 
-func cdnWizardSecretAttribute(name, wire string) schema.StringAttribute {
+func cdnWizardSecretAttribute(name, wire, about, docs string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,
 		Sensitive:  true,
 		WriteOnly:  true,
 		Validators: []validator.String{stringvalidator.LengthAtLeast(1), cdnRequiresWOVersion(name)},
-		Description: "Wizard setting " + wire + ". Applies to the whole service. " + cdnWriteOnlyNote +
-			" Requires " + name + cdnWOVersionSuffix + ". It is sent on create, and when " + name + cdnWOVersionSuffix + " changes.",
+		Description: about + " Wizard string id: " + wire + ". Applies to the whole service. " + cdnWriteOnlyNote +
+			" Requires " + name + cdnWOVersionSuffix + ". It is sent on create, and when " + name + cdnWOVersionSuffix + " changes." +
+			" See " + cdnDocsHost + cdnDocsPath + docs,
 	}
 }
 

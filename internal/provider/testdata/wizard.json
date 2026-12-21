@@ -1276,6 +1276,7 @@
             "name": "wizard.steps.security.fields.edgeAuth.hmac.enable.name",
             "description": "wizard.steps.security.fields.edgeAuth.hmac.enable.description",
             "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.enable.longDescription",
+            "docs": "/docs/configuration/configuration/security#hmac-tokens",
             "value": false,
             "conditionalFields": [
               {
@@ -1284,6 +1285,7 @@
                 "name": "wizard.steps.security.fields.edgeAuth.hmac.ttl.name",
                 "description": "wizard.steps.security.fields.edgeAuth.hmac.ttl.description",
                 "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.ttl.longDescription",
+                "docs": "/docs/configuration/configuration/security#hmac-tokens",
                 "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.ttl.regexErrorHint",
                 "value": 60,
                 "ruleJsonPath": "hmac_auth.ttl",
@@ -1298,6 +1300,7 @@
                 "name": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.name",
                 "description": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.description",
                 "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.longDescription",
+                "docs": "/docs/configuration/configuration/security#hmac-tokens",
                 "valueOptions": [
                   {
                     "value": "header",
@@ -1319,6 +1322,7 @@
                     "name": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.name",
                     "description": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.description",
                     "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
                     "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.regexErrorHint",
                     "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.placeholderText",
                     "validationRegex": "header_key_regex",
@@ -1334,6 +1338,7 @@
                     "name": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.name",
                     "description": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.description",
                     "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
                     "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.regexErrorHint",
                     "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.placeholderText",
                     "validationRegex": "header_key_regex",
@@ -1349,6 +1354,7 @@
                     "name": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.name",
                     "description": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.description",
                     "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
                     "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.regexErrorHint",
                     "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.placeholderText",
                     "validationRegex": "url_param_regex",
@@ -1368,6 +1374,7 @@
             "name": "wizard.steps.security.fields.edgeAuth.cat.enable.name",
             "description": "wizard.steps.security.fields.edgeAuth.cat.enable.description",
             "longDescription": "wizard.steps.security.fields.edgeAuth.cat.enable.longDescription",
+            "docs": "/docs/configuration/configuration/security#common-access-tokens",
             "value": false,
             "conditionalFields": [
               {
@@ -1376,6 +1383,7 @@
                 "name": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.name",
                 "description": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.description",
                 "longDescription": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.longDescription",
+                "docs": "/docs/configuration/configuration/security#common-access-tokens",
                 "valueOptions": [
                   {
                     "value": "header",
@@ -1398,6 +1406,7 @@
                     "name": "wizard.steps.security.fields.edgeAuth.cat.queryParam.name",
                     "description": "wizard.steps.security.fields.edgeAuth.cat.queryParam.description",
                     "longDescription": "wizard.steps.security.fields.edgeAuth.cat.queryParam.longDescription",
+                    "docs": "/docs/configuration/configuration/security#common-access-tokens",
                     "regexErrorHint": "wizard.steps.security.fields.edgeAuth.cat.queryParam.regexErrorHint",
                     "placeholderText": "wizard.steps.security.fields.edgeAuth.cat.queryParam.placeholderText",
                     "validationRegex": "url_param_regex",
@@ -1417,6 +1426,7 @@
             "name": "wizard.steps.security.fields.edgeAuth.hmacKey.name",
             "description": "wizard.steps.security.fields.edgeAuth.hmacKey.description",
             "longDescription": "wizard.steps.security.fields.edgeAuth.hmacKey.longDescription",
+            "docs": "/docs/configuration/configuration/security#hmac-tokens",
             "placeholderText": "wizard.steps.security.fields.edgeAuth.hmacKey.placeholderText",
             "value": "",
             "settingsKey": "hmac_auth_key",
@@ -1428,6 +1438,7 @@
             "name": "wizard.steps.security.fields.edgeAuth.catKeyset.name",
             "description": "wizard.steps.security.fields.edgeAuth.catKeyset.description",
             "longDescription": "wizard.steps.security.fields.edgeAuth.catKeyset.longDescription",
+            "docs": "/docs/configuration/configuration/security#common-access-tokens",
             "placeholderText": "wizard.steps.security.fields.edgeAuth.catKeyset.placeholderText",
             "value": "",
             "settingsKey": "cat_auth_cose_keyset",
