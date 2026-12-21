@@ -176,7 +176,7 @@ func TestOriginS3RejectsEmptyStrings(t *testing.T) {
 	}
 }
 
-// The S3 attribute validators copy the API's validateOriginS3 rules.
+// The S3 attribute validators copy the API's S3 origin rules.
 func TestOriginS3Validators(t *testing.T) {
 	ctx := context.Background()
 	attrs := cdnOriginS3Block().Attributes

@@ -289,7 +289,7 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// Copies of the API's validateOriginS3 rules.
+// Copies of the API's S3 origin rules.
 const cdnS3ErrorDocumentMaxAgeMax = 999999999
 
 var (
