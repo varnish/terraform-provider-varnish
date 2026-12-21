@@ -308,14 +308,14 @@ func cdnOriginS3Block() schema.SingleNestedBlock {
 			"and port, host_header and allow_insecure_tls must be unset.",
 		Attributes: map[string]schema.Attribute{
 			"bucket": schema.StringAttribute{
-				Required:    true,
+				Optional:    true,
 				Validators:  []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
-				Description: "Bucket name, in lower case.",
+				Description: "Bucket name, in lower case. Required when the s3 block is set.",
 			},
 			"region": schema.StringAttribute{
-				Required:    true,
+				Optional:    true,
 				Validators:  []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
-				Description: "Bucket region, e.g. eu-north-1.",
+				Description: "Bucket region, e.g. eu-north-1. Required when the s3 block is set.",
 			},
 			"provider": schema.StringAttribute{
 				Optional:    true,
@@ -450,10 +450,16 @@ func cdnCheckOrigin(o cdnOriginModel) []string {
 	if o.S3 == nil {
 		return problems
 	}
+	if o.S3.Bucket.IsNull() {
+		problems = append(problems, "s3 bucket is required.")
+	}
+	if o.S3.Region.IsNull() {
+		problems = append(problems, "s3 region is required.")
+	}
 
 	host, hostOK := knownString(o.Host)
 	bucket, bucketOK := knownString(o.S3.Bucket)
-	if hostOK && bucketOK {
+	if hostOK && bucketOK && !o.S3.Bucket.IsNull() {
 		// the API lower-cases both, which would show as a change after apply
 		if host != strings.ToLower(host) || bucket != strings.ToLower(bucket) {
 			problems = append(problems, "host and s3 bucket must be in lower case.")

@@ -381,6 +381,13 @@ func TestCheckOrigin(t *testing.T) {
 	unknownType.BackendType = types.StringUnknown()
 	s3MaxAgeOnly := s3Origin("x")
 	s3MaxAgeOnly.S3.ErrorDocument = types.StringNull()
+	s3NoBucket := s3Origin("x")
+	s3NoBucket.S3.Bucket = types.StringNull()
+	s3NoRegion := s3Origin("x")
+	s3NoRegion.S3.Region = types.StringNull()
+	s3UnknownBucket := s3Origin("x")
+	s3UnknownBucket.S3.Bucket = types.StringUnknown()
+	s3UnknownBucket.S3.Region = types.StringUnknown()
 
 	cases := map[string]struct {
 		o    cdnOriginModel
@@ -398,6 +405,9 @@ func TestCheckOrigin(t *testing.T) {
 		"s3 secret only":  {s3SecretOnly, "requires access_key_id"},
 		"unknown backend": {unknownType, ""},
 		"s3 max age only": {s3MaxAgeOnly, "requires error_document"},
+		"s3 no bucket":    {s3NoBucket, "s3 bucket is required"},
+		"s3 no region":    {s3NoRegion, "s3 region is required"},
+		"s3 unknown":      {s3UnknownBucket, ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

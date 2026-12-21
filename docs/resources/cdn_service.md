@@ -148,18 +148,15 @@ Optional:
 <a id="nestedblock--origin--s3"></a>
 ### Nested Schema for `origin.s3`
 
-Required:
-
-- `bucket` (String) Bucket name, in lower case.
-- `region` (String) Bucket region, e.g. eu-north-1.
-
 Optional:
 
 - `access_key_id` (String) Access key id of a private bucket. Set it together with secret_access_key. The API cannot clear credentials: removing both from the configuration keeps the stored key pair.
+- `bucket` (String) Bucket name, in lower case. Required when the s3 block is set.
 - `error_document` (String) Absolute path of the page served on errors, e.g. /404.html.
 - `error_document_max_age` (Number) Max age in seconds of the error document response. Requires error_document.
 - `index_document` (String) File name served for a directory request, e.g. index.html.
 - `provider` (String) aws, gcp, or custom for another S3-compatible service that uses AWS SigV4 signing.
+- `region` (String) Bucket region, e.g. eu-north-1. Required when the s3 block is set.
 - `secret_access_key` (String, Sensitive) Secret access key. Stored in state (sensitive). The API never returns it, so drift cannot be detected. It is sent only when the configured value changes. Removing it from the configuration keeps the stored key.
 
 

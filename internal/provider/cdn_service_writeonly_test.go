@@ -162,6 +162,40 @@ func TestUpdate_KeepsWriteOnlySecrets(t *testing.T) {
 	}
 }
 
+// Terraform requires a Required attribute of a SingleNestedBlock even when the
+// block is absent, so no attribute inside one may be Required.
+func TestSingleNestedBlocksHaveNoRequired(t *testing.T) {
+	resp := &resource.SchemaResponse{}
+	(&cdnServiceResource{}).Schema(context.Background(), resource.SchemaRequest{}, resp)
+
+	var walk func(name string, b schema.Block, single bool)
+	walk = func(name string, b schema.Block, single bool) {
+		var attrs map[string]schema.Attribute
+		var blocks map[string]schema.Block
+		switch v := b.(type) {
+		case schema.SingleNestedBlock:
+			attrs, blocks, single = v.Attributes, v.Blocks, true
+		case schema.ListNestedBlock:
+			attrs, blocks = v.NestedObject.Attributes, v.NestedObject.Blocks
+		case schema.SetNestedBlock:
+			attrs, blocks = v.NestedObject.Attributes, v.NestedObject.Blocks
+		default:
+			t.Fatalf("%s: unhandled block type %T", name, b)
+		}
+		for n, a := range attrs {
+			if single && a.IsRequired() {
+				t.Errorf("%s.%s is Required inside a single nested block", name, n)
+			}
+		}
+		for n, c := range blocks {
+			walk(name+"."+n, c, single)
+		}
+	}
+	for n, b := range resp.Schema.Blocks {
+		walk(n, b, false)
+	}
+}
+
 // Optional S3 strings reject "", which the API treats as unset.
 func TestOriginS3RejectsEmptyStrings(t *testing.T) {
 	attrs := cdnOriginS3Block().Attributes
