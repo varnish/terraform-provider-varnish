@@ -207,10 +207,15 @@ resource "varnish_cdn_service" "web" {
       allow_list          = { enable = false, acl = [] }
       deny_list           = { enable = false, action = "403", acl = [] } # 400 | 403 | 404
       waf = {
-        enable = false
-        mode   = "deny" # detect | deny
-        owasp  = false
-        atomic = false
+        enable       = false
+        mode         = "deny" # detect | deny; start with detect
+        owasp        = false  # OWASP Core Rule Set
+        atomic       = false  # advanced rule set, a billed add-on; replaces owasp when true
+        skip_rule_id = []     # ids of rules that give false positives, e.g. ["942100"]
+        bypass = {
+          enable = false
+          acl    = [] # clients that skip the WAF, e.g. ["192.0.2.0/24", "!192.0.2.23"]
+        }
       }
       edge_auth = {
         hmac = { enable = false, ttl = 60, token_location = "header" } # header | query

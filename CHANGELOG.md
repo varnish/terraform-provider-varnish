@@ -27,6 +27,14 @@ FEATURES:
   report an empty set and reject a non-empty one.
 * **New data source:** `varnish_cdn_locations`, the locations a service can choose.
 
+IMPROVEMENTS:
+
+* `varnish_cdn_service`: Every `settings` field and edge authentication key now says
+  what it does and links to its page in the Varnish CDN documentation, where there
+  is one.
+* New guides: getting started, settings and overrides, WAF, secrets, S3 origins and
+  service locations.
+
 BUG FIXES:
 
 * `varnish_cdn_service`: Origins keep their S3 settings when read, so an origin update

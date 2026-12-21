@@ -30,7 +30,14 @@ form therefore works unchanged with either tool.
 | `varnish_cdn_wizard_templates` | data source | Available wizard templates |
 | `varnish_cdn_locations` | data source | Location names for `varnish_cdn_service` `locations` |
 
-Full documentation is in [docs/](docs/).
+Full documentation is in [docs/](docs/). Guides in [docs/guides/](docs/guides/):
+
+- [Getting started](docs/guides/getting-started.md): token, provider, a service, DNS and certificates
+- [Settings and overrides](docs/guides/settings-and-overrides.md)
+- [Web application firewall (WAF)](docs/guides/waf.md)
+- [Secrets](docs/guides/secrets.md)
+- [S3 origins](docs/guides/s3-origins.md)
+- [Service locations](docs/guides/locations.md)
 
 ## Authentication
 
