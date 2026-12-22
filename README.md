@@ -9,7 +9,8 @@ wizard (caching/WAF/routing). Product resources carry a product infix, e.g.
 
 The same provider binary works with both Terraform (1.0+) and OpenTofu (1.6+), since
 both speak plugin protocol 6. The examples below use `terraform`; with OpenTofu, run
-`tofu` instead.
+`tofu` instead. The write-only `*_wo` secret attributes need Terraform 1.11+ or
+OpenTofu 1.11+.
 
 The `source = "varnish/varnish"` short form expands to the registry of the CLI in
 use: `registry.terraform.io/varnish/varnish` for Terraform, and
@@ -27,8 +28,16 @@ form therefore works unchanged with either tool.
 | `varnish_roles` | data source | Role names for `varnish_org_user` |
 | `varnish_cdn_domain_dns` | data source | Expected DNS records and verification status |
 | `varnish_cdn_wizard_templates` | data source | Available wizard templates |
+| `varnish_cdn_locations` | data source | Location names for `varnish_cdn_service` `locations` |
 
-Full documentation is in [docs/](docs/).
+Full documentation is in [docs/](docs/). Guides in [docs/guides/](docs/guides/):
+
+- [Getting started](docs/guides/getting-started.md): token, provider, a service, DNS and certificates
+- [Settings and overrides](docs/guides/settings-and-overrides.md)
+- [Web application firewall (WAF)](docs/guides/waf.md)
+- [Secrets](docs/guides/secrets.md)
+- [S3 origins](docs/guides/s3-origins.md)
+- [Service locations](docs/guides/locations.md)
 
 ## Authentication
 
@@ -155,6 +164,9 @@ export VARNISH_ACCESS_TOKEN=$(curl -s -X POST -H "Authorization: Bearer $ORG_TOK
 
 make testacc
 ```
+
+The locations test chooses the first country from `GET /cdn/locations` and skips
+when the API lists none. Set `VARNISH_TEST_LOCATION` to choose a specific location.
 
 ### Adding a product
 

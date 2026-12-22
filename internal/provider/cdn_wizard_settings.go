@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
@@ -235,13 +239,22 @@ func keyList(keys []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(keys[:maxListedKeys], ", "), len(keys)-maxListedKeys)
 }
 
-// cdnSettingsWireKeys returns every wizard string id the schema covers.
+// cdnSettingsWireKeys returns every wizard string id the resource covers.
 func cdnSettingsWireKeys() []string {
-	var out []string
+	out := cdnWizardSecretWires()
+	for _, f := range cdnSettingsLeaves() {
+		out = append(out, f.wire)
+	}
+	return out
+}
+
+// cdnSettingsLeaves returns every leaf of the settings tree.
+func cdnSettingsLeaves() []cdnSettingsField {
+	var out []cdnSettingsField
 	var walk func(f cdnSettingsField)
 	walk = func(f cdnSettingsField) {
 		if f.children == nil {
-			out = append(out, f.wire)
+			out = append(out, f)
 			return
 		}
 		for _, c := range f.children {
@@ -252,6 +265,101 @@ func cdnSettingsWireKeys() []string {
 		walk(f)
 	}
 	return out
+}
+
+const (
+	wireHMACKey   = "security.edgeAuth.hmacKey"
+	wireCatKeyset = "security.edgeAuth.catKeyset"
+)
+
+// cdnWriteOnly is a write-only attribute and the version attribute that resends it.
+type cdnWriteOnly struct {
+	attr    string
+	value   types.String
+	version types.Int64
+}
+
+// cdnWizardSecrets maps the wizard secrets, write-only attributes outside settings, by string id.
+func cdnWizardSecrets(m cdnServiceModel) map[string]cdnWriteOnly {
+	return map[string]cdnWriteOnly{
+		wireHMACKey:   {cdnHMACKeyAttrName, m.HMACKeyWO, m.HMACKeyWOVersion},
+		wireCatKeyset: {cdnCatKeysetAttrName, m.CatKeysetWO, m.CatKeysetWOVersion},
+	}
+}
+
+func cdnWizardSecretWires() []string {
+	return slices.Collect(maps.Keys(cdnWizardSecrets(cdnServiceModel{})))
+}
+
+// cdnWizardSecretsToSend returns the configured wizard secrets to write. Without
+// prior state (create) every set secret is sent, else only those whose version
+// changed. The API keeps a secret that is not sent.
+func cdnWizardSecretsToSend(config cdnServiceModel, state *cdnServiceModel) map[string]any {
+	var prior map[string]cdnWriteOnly
+	if state != nil {
+		prior = cdnWizardSecrets(*state)
+	}
+
+	out := map[string]any{}
+	for wire, c := range cdnWizardSecrets(config) {
+		if c.value.IsNull() || c.value.IsUnknown() {
+			continue
+		}
+		if p, ok := prior[wire]; ok && p.version.Equal(c.version) {
+			continue
+		}
+		out[wire] = c.value.ValueString()
+	}
+	return out
+}
+
+// cdnValidateOverrides rejects override rules for secrets and for global
+// settings. Newer APIs drop a rule for a global setting, which fails the apply.
+func cdnValidateOverrides(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) {
+	at := path.Root(cdnSettingsAttrName).AtName(cdnOverridesAttrName)
+	var overrides types.List
+	diags.Append(config.GetAttribute(ctx, at, &overrides)...)
+	if diags.HasError() || overrides.IsNull() || overrides.IsUnknown() {
+		return
+	}
+
+	global := map[string]bool{}
+	for _, f := range cdnSettingsLeaves() {
+		global[f.wire] = f.global
+	}
+	secrets := cdnWizardSecrets(cdnServiceModel{})
+
+	for i, e := range overrides.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		rules, ok := obj.Attributes()["rules"].(types.Set)
+		if !ok || rules.IsNull() || rules.IsUnknown() {
+			continue
+		}
+		for _, r := range rules.Elements() {
+			rule, ok := r.(types.Object)
+			if !ok || rule.IsNull() || rule.IsUnknown() {
+				continue
+			}
+			id, ok := knownString(rule.Attributes()["string_id"])
+			if !ok {
+				continue
+			}
+			rulesPath := at.AtListIndex(i).AtName("rules")
+			if secret, isSecret := secrets[id]; isSecret {
+				diags.AddAttributeError(rulesPath, "Setting not allowed in an override",
+					fmt.Sprintf("%s is a secret and cannot be used in an override rule. Set it with %s instead.", id, secret.attr))
+				continue
+			}
+			if global[id] {
+				diags.AddAttributeError(rulesPath, "Setting not allowed in an override",
+					fmt.Sprintf("%s applies to the whole service, so it cannot be used in an override rule. "+
+						"The API drops such a rule, which makes the apply fail. Remove the rule and set it in settings instead.", id))
+			}
+		}
+	}
 }
 
 func cdnFieldFromAPI(ctx context.Context, f cdnSettingsField, settings map[string]any, diags *diag.Diagnostics) attr.Value {

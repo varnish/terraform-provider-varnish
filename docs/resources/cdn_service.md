@@ -14,6 +14,10 @@ A CDN service: a set of origins and domains deployed to the CDN.
 
 ```terraform
 resource "varnish_cdn_service" "web" {
+  # Optional: serve only from these locations (see the varnish_cdn_locations
+  # data source). Omit it to keep the current choice.
+  locations = ["Sweden", "Norway"]
+
   domain {
     fqdn = "www.example.com"
     tls  = true
@@ -39,6 +43,21 @@ resource "varnish_cdn_service" "web" {
     port       = 443
     enable_tls = true
     is_default = true
+  }
+
+  # An S3 bucket as origin. host is the bucket's virtual-hosted endpoint.
+  origin {
+    name         = "assets"
+    host         = "assets.s3.eu-north-1.amazonaws.com"
+    enable_tls   = true
+    backend_type = "s3"
+    s3 {
+      bucket         = "assets"
+      region         = "eu-north-1"
+      index_document = "index.html"
+      # A private bucket also sets access_key_id, secret_access_key_wo and
+      # secret_access_key_wo_version.
+    }
   }
 
   # Wizard configuration. Declare only the leaves you want to manage: the rest
@@ -70,8 +89,15 @@ resource "varnish_cdn_service" "web" {
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `deployed` (Boolean) Whether the service is deployed. Services auto-deploy on create.
 - `domain` (Block List) Domains served by this service. (see [below for nested schema](#nestedblock--domain))
+- `edge_auth_cat_keyset_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) COSE key set that verifies Common Access Tokens, base64url encoded. Wizard string id: security.edgeAuth.catKeyset. Applies to the whole service. Write-only: not stored in state, needs Terraform 1.11+ or OpenTofu 1.11+. The API never returns it. Requires edge_auth_cat_keyset_wo_version. It is sent on create, and when edge_auth_cat_keyset_wo_version changes. See https://www.varnish-cdn.com/docs/configuration/configuration/security#common-access-tokens
+- `edge_auth_cat_keyset_wo_version` (Number) Change it to send a new edge_auth_cat_keyset_wo value.
+- `edge_auth_hmac_key_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Shared secret your application signs URLs with. After a change the previous key also stays valid, so URLs signed with it keep working. Wizard string id: security.edgeAuth.hmacKey. Applies to the whole service. Write-only: not stored in state, needs Terraform 1.11+ or OpenTofu 1.11+. The API never returns it. Requires edge_auth_hmac_key_wo_version. It is sent on create, and when edge_auth_hmac_key_wo_version changes. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `edge_auth_hmac_key_wo_version` (Number) Change it to send a new edge_auth_hmac_key_wo value.
+- `locations` (Set of String) Names of the locations the service is served from, as listed by the varnish_cdn_locations data source. Choose one region, or one or more countries. Names match case-insensitively. An empty set removes the restriction. Omit it to keep the current choice. APIs without location support report an empty set and reject a non-empty one.
 - `origin` (Block List) Origin servers for the service. Exactly one should be marked is_default. (see [below for nested schema](#nestedblock--origin))
 - `settings` (Attributes) Wizard (caching/security/routing) configuration. Every leaf is optional and computed: leaves you do not set keep tracking the server, so unmanaged parts of the wizard never show as drift. Removing a leaf you previously set does not revert it, it only stops managing it. An omitted field tracks the service's current value, which starts from its wizard answer template default; terraform plan and import show the effective values. What the fields mean is documented at https://www.varnish-cdn.com/docs/configuration. (see [below for nested schema](#nestedatt--settings))
 - `wizard_answer_template_id` (Number) Wizard answer template id used at creation time. Defaults to the latest available template when omitted. Available ids come from the varnish_cdn_wizard_templates data source (answerTemplates[].id). Changing it recreates the service, except when state holds no value yet (services created before the API recorded the template id report none): setting it then only adopts it into state.
@@ -80,6 +106,7 @@ resource "varnish_cdn_service" "web" {
 
 - `created_at` (String) Creation timestamp (RFC3339).
 - `id` (String) Server-assigned service identifier.
+- `location_state` (String) Whether the service is served from its chosen locations. settled: it is. migrating: normal after changing locations, and becomes settled once the move completes. blocked: a chosen location has no capacity, so the service stays where it was until you choose another location. Null when the API has no location support.
 - `name` (String) Service name. Set from the first domain at creation. It can be renamed in the UI.
 - `origin_secret` (String, Sensitive) Shared secret the CDN sends to origins.
 - `status` (String) Service status (deployed/undeployed/unknown).
@@ -114,14 +141,36 @@ Required:
 
 - `host` (String) Origin hostname or IP.
 - `name` (String) Origin name.
-- `port` (Number) Origin port (e.g. 80 or 443).
 
 Optional:
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `allow_insecure_tls` (Boolean) Skip origin TLS certificate verification.
+- `backend_type` (String) Origin type: http, or s3 for an S3 bucket configured in the s3 block.
 - `enable_tls` (Boolean) Connect to the origin over TLS.
 - `host_header` (String) Host header to send to the origin.
 - `is_default` (Boolean) Whether this is the default origin.
+- `port` (Number) Origin port (e.g. 80 or 443). Required for http origins, not allowed for s3 origins.
+- `s3` (Block, Optional) S3 bucket of an s3 origin. Required when backend_type is s3, not allowed otherwise. The origin's host must be the bucket's virtual-hosted endpoint, starting with "<bucket>.", enable_tls must be true, and port, host_header and allow_insecure_tls must be unset. (see [below for nested schema](#nestedblock--origin--s3))
+
+<a id="nestedblock--origin--s3"></a>
+### Nested Schema for `origin.s3`
+
+Optional:
+
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `access_key_id` (String) Access key id of a private bucket. Set it together with secret_access_key_wo. The API cannot clear credentials: removing both from the configuration keeps the stored key pair.
+- `bucket` (String) Bucket name, in lower case. Required when the s3 block is set.
+- `error_document` (String) Absolute path of the page served on errors, e.g. /404.html.
+- `error_document_max_age` (Number) Max age in seconds of the error document response. Requires error_document.
+- `index_document` (String) File name served for a directory request, e.g. index.html.
+- `provider` (String) aws, gcp, or custom for another S3-compatible service that uses AWS SigV4 signing.
+- `region` (String) Bucket region, e.g. eu-north-1. Required when the s3 block is set.
+- `secret_access_key_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Secret access key. Write-only: not stored in state, needs Terraform 1.11+ or OpenTofu 1.11+. The API never returns it. Requires secret_access_key_wo_version. It is sent when the origin is new, when access_key_id changes or when secret_access_key_wo_version changes. Removing it from the configuration keeps the stored key.
+- `secret_access_key_wo_version` (Number) Change it to send a new secret_access_key_wo value.
+
 
 
 <a id="nestedatt--settings"></a>
@@ -134,7 +183,7 @@ Optional:
 - `headers` (Attributes) (see [below for nested schema](#nestedatt--settings--headers))
 - `high_availability` (Attributes) (see [below for nested schema](#nestedatt--settings--high_availability))
 - `optimisation` (Attributes) (see [below for nested schema](#nestedatt--settings--optimisation))
-- `overrides` (Attributes List) Custom rules: settings applied only to requests matching the given paths, extensions or origin. The list is declared in full and is applied in order. (see [below for nested schema](#nestedatt--settings--overrides))
+- `overrides` (Attributes List) Custom rules: settings applied only to requests matching the given paths, extensions or origin. The list is declared in full and is applied in order. Settings that apply to the whole service, marked as such in their description, cannot be used in an override, and neither can the edge auth secrets. (see [below for nested schema](#nestedatt--settings--overrides))
 - `query_params` (Attributes) (see [below for nested schema](#nestedatt--settings--query_params))
 - `security` (Attributes) (see [below for nested schema](#nestedatt--settings--security))
 
@@ -151,10 +200,10 @@ Optional:
 
 Optional:
 
-- `action` (String) Wizard setting cookies.onCookie.action. Valid values: pass, remove, allow_list (services on an older wizard version use allowList instead). Wizard default: remove (omit to track the service value).
-- `allow_drupal_cookies` (Boolean) Wizard setting cookies.onCookie.allowDrupalCookies.
-- `allow_list` (List of String) Wizard setting cookies.onCookie.allowList.
-- `allow_wordpress_cookies` (Boolean) Wizard setting cookies.onCookie.allowWordpressCookies.
+- `action` (String) What to do with requests that carry cookies. pass keeps them and bypasses the cache, allow_list keeps only the cookies in allow_list. Wizard string id: cookies.onCookie.action. Valid values: pass, remove, allow_list (services on an older wizard version use allowList instead). Wizard default: remove (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/cookies#on-cookie
+- `allow_drupal_cookies` (Boolean) Also keeps cookies commonly used by Drupal when action is allow_list. Wizard string id: cookies.onCookie.allowDrupalCookies.
+- `allow_list` (List of String) Cookies kept when action is allow_list. All others are removed. At most 5. Wizard string id: cookies.onCookie.allowList.
+- `allow_wordpress_cookies` (Boolean) Also keeps cookies commonly used by WordPress when action is allow_list. Wizard string id: cookies.onCookie.allowWordpressCookies.
 
 
 <a id="nestedatt--settings--cookies--on_set_cookie"></a>
@@ -162,9 +211,9 @@ Optional:
 
 Optional:
 
-- `action` (String) Wizard setting cookies.onSetCookie.action. Valid values: pass, remove, allow_list, deny_list (services on an older wizard version use allowList, denyList instead). Wizard default: pass (omit to track the service value).
-- `allow_list` (List of String) Wizard setting cookies.onSetCookie.allowList.
-- `deny_list` (List of String) Wizard setting cookies.onSetCookie.denyList.
+- `action` (String) What to do when the origin sends Set-Cookie headers. pass bypasses the cache, remove removes them, allow_list and deny_list keep or remove the listed ones. Wizard string id: cookies.onSetCookie.action. Valid values: pass, remove, allow_list, deny_list (services on an older wizard version use allowList, denyList instead). Wizard default: pass (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/cookies#on-set-cookie
+- `allow_list` (List of String) Set-Cookie headers kept when action is allow_list. All others are removed. At most 5. Wizard string id: cookies.onSetCookie.allowList.
+- `deny_list` (List of String) Set-Cookie headers removed when action is deny_list. All others are kept. At most 5. Wizard string id: cookies.onSetCookie.denyList.
 
 
 
@@ -173,30 +222,31 @@ Optional:
 
 Optional:
 
-- `allow_body_with_get` (Boolean) Wizard setting general.allowBodyWithGet.
-- `allow_methods` (List of String) Wizard setting general.allowMethods.
-- `backend_retry` (Boolean) Wizard setting general.backendRetry.
-- `cacheable_ttl_override` (String) Wizard setting general.cacheableTTLOverride.
+- `allow_body_with_get` (Boolean) Allows request bodies on GET and HEAD requests. Wizard string id: general.allowBodyWithGet.
+- `allow_methods` (List of String) HTTP methods clients may use. Wizard string id: general.allowMethods. See https://www.varnish-cdn.com/docs/configuration/configuration/general#allowed-methods
+- `backend_retry` (Boolean) Retries a request that got a 5xx response from the origin, on another origin if there is one. Wizard string id: general.backendRetry. See https://www.varnish-cdn.com/docs/configuration/configuration/general#backend-retry
+- `cacheable_ttl_override` (String) TTL of cacheable objects, a duration such as 10m. Wizard string id: general.cacheableTTLOverride. See https://www.varnish-cdn.com/docs/configuration/configuration/general#set-static-ttl
 - `chunked_body` (Attributes) (see [below for nested schema](#nestedatt--settings--general--chunked_body))
-- `enable_cacheable_ttl_override` (Boolean) Wizard setting general.enableCacheableTTLOverride.
-- `enable_error_code_ttl_override` (Boolean) Wizard setting general.enableErrorCodeTTLOverride.
-- `enable_url_rewrite` (Boolean) Wizard setting general.enableUrlRewrite.
-- `error_code_ttl_override` (String) Wizard setting general.errorCodeTTLOverride.
-- `first_byte_timeout` (String) Wizard setting general.firstByteTimeout.
-- `max_req_body_size` (String) Wizard setting general.maxReqBodySize.
+- `debug_mode` (String) Adds an X-CDN-error header to every response that explains how the CDN handled the request. Wizard string id: general.debugMode. Applies to the whole service, so it cannot be used in an override rule. Valid values: disable, enable. Wizard default: disable (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/general#debug-mode
+- `enable_cacheable_ttl_override` (Boolean) Gives cacheable objects the fixed TTL in cacheable_ttl_override. Wizard string id: general.enableCacheableTTLOverride. See https://www.varnish-cdn.com/docs/configuration/configuration/general#time-to-live-of-objects-ttl
+- `enable_error_code_ttl_override` (Boolean) Gives 4xx and 5xx responses the fixed TTL in error_code_ttl_override. Wizard string id: general.enableErrorCodeTTLOverride. See https://www.varnish-cdn.com/docs/configuration/configuration/general#time-to-live-of-objects-ttl
+- `enable_url_rewrite` (Boolean) Rewrites the request URL to url_rewrite, then matches rules again. Wizard string id: general.enableUrlRewrite. See https://www.varnish-cdn.com/docs/configuration/configuration/general#url-rewrite
+- `error_code_ttl_override` (String) TTL of 4xx and 5xx responses, a duration such as 10m. Wizard string id: general.errorCodeTTLOverride. See https://www.varnish-cdn.com/docs/configuration/configuration/general#set-static-ttl
+- `first_byte_timeout` (String) How long to wait for the first byte from the origin, a duration such as 10s. Wizard string id: general.firstByteTimeout. See https://www.varnish-cdn.com/docs/configuration/configuration/general#first-byte-timeout
+- `max_req_body_size` (String) Largest request body allowed, in bytes, with an optional k, m or g suffix, such as 10m. Wizard string id: general.maxReqBodySize. See https://www.varnish-cdn.com/docs/configuration/configuration/general#max-body-size
 - `sharding` (Attributes) (see [below for nested schema](#nestedatt--settings--general--sharding))
-- `uncacheable` (Boolean) Wizard setting general.uncacheable.
-- `uncacheable_ttl` (String) Wizard setting general.uncacheableTTL.
-- `url_decode_reserved` (String) Wizard setting general.urlDecodeReserved. Valid values: enabled, skip. Wizard default: enabled (omit to track the service value).
-- `url_rewrite` (String) Wizard setting general.urlRewrite.
-- `websocket` (String) Wizard setting general.websocket. Valid values: disable, enable, exclusive. Wizard default: disable (omit to track the service value).
+- `uncacheable` (Boolean) Disables caching. Wizard string id: general.uncacheable. See https://www.varnish-cdn.com/docs/configuration/configuration/general#disable-cache
+- `uncacheable_ttl` (String) How long the CDN remembers that an object is uncacheable, a duration such as 1m. Wizard string id: general.uncacheableTTL. See https://www.varnish-cdn.com/docs/configuration/configuration/general#uncacheable-ttl
+- `url_decode_reserved` (String) Decodes percent-encoded characters that need no encoding in the request URL, such as %61 to a. skip leaves the URL as sent. Wizard string id: general.urlDecodeReserved. Applies to the whole service, so it cannot be used in an override rule. Valid values: enabled, skip. Wizard default: enabled (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/general#reserved-character-url-decoding
+- `url_rewrite` (String) Path the request URL is rewritten to. Must start with /. Wizard string id: general.urlRewrite. See https://www.varnish-cdn.com/docs/configuration/configuration/general#url-rewrite
+- `websocket` (String) Whether clients can open WebSocket connections to the origin. exclusive allows only WebSocket traffic. WebSocket traffic is billed per minute of connection time. Wizard string id: general.websocket. Valid values: disable, enable, exclusive. Wizard default: disable (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/general#websocket
 
 <a id="nestedatt--settings--general--chunked_body"></a>
 ### Nested Schema for `settings.general.chunked_body`
 
 Optional:
 
-- `action` (String) Wizard setting general.chunkedBody.action. Valid values: deny, cache, allow. Wizard default: deny (omit to track the service value).
+- `action` (String) What to do with chunked request bodies. Wizard string id: general.chunkedBody.action. Valid values: deny, cache, allow. Wizard default: deny (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/general#big-uploads
 
 
 <a id="nestedatt--settings--general--sharding"></a>
@@ -204,8 +254,8 @@ Optional:
 
 Optional:
 
-- `enable` (Boolean) Wizard setting general.sharding.
-- `hash_source` (String) Wizard setting general.sharding.hashSource. Valid values: url, client_ip. Wizard default: url (omit to track the service value).
+- `enable` (Boolean) Sends similar requests to the same origin. Wizard string id: general.sharding. See https://www.varnish-cdn.com/docs/configuration/configuration/general#sharding
+- `hash_source` (String) What sharding groups requests by. Wizard string id: general.sharding.hashSource. Valid values: url, client_ip. Wizard default: url (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/general#sharding
 
 
 
@@ -214,19 +264,19 @@ Optional:
 
 Optional:
 
-- `hash_headers` (List of String) Wizard setting headers.hashHeaders.
+- `hash_headers` (List of String) Request headers added to the cache key. At most 5. Wizard string id: headers.hashHeaders. See https://www.varnish-cdn.com/docs/configuration/configuration/headers#custom-cache-key-headers
 - `on_auth_header` (Attributes) (see [below for nested schema](#nestedatt--settings--headers--on_auth_header))
-- `set_backend_headers` (Attributes List) Wizard setting headers.setBackendHeaders. Row values are treated as secrets and hidden from plan output. (see [below for nested schema](#nestedatt--settings--headers--set_backend_headers))
-- `set_headers_for_delivery` (Attributes List) Wizard setting headers.setHeadersForDelivery. (see [below for nested schema](#nestedatt--settings--headers--set_headers_for_delivery))
-- `true_client_ip` (Boolean) Wizard setting headers.trueClientIp.
-- `unset_headers_for_delivery` (List of String) Wizard setting headers.unsetHeadersForDelivery.
+- `set_backend_headers` (Attributes List) Headers added to requests to the origin. At most 5 rows. Wizard string id: headers.setBackendHeaders. Row values are treated as secrets and hidden from plan output. See https://www.varnish-cdn.com/docs/configuration/configuration/headers#set-request-headers (see [below for nested schema](#nestedatt--settings--headers--set_backend_headers))
+- `set_headers_for_delivery` (Attributes List) Headers added to responses to clients. At most 5 rows. Wizard string id: headers.setHeadersForDelivery. See https://www.varnish-cdn.com/docs/configuration/configuration/headers#set-response-headers (see [below for nested schema](#nestedatt--settings--headers--set_headers_for_delivery))
+- `true_client_ip` (Boolean) Adds an X-True-Client-IP header with the client IP address. Wizard string id: headers.trueClientIp. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/general#true-client-ip
+- `unset_headers_for_delivery` (List of String) Headers removed from responses to clients. At most 5. Wizard string id: headers.unsetHeadersForDelivery. See https://www.varnish-cdn.com/docs/configuration/configuration/headers#remove-returned-headers
 
 <a id="nestedatt--settings--headers--on_auth_header"></a>
 ### Nested Schema for `settings.headers.on_auth_header`
 
 Optional:
 
-- `action` (String) Wizard setting headers.onAuthHeader.action. Valid values: remove, pass. Wizard default: pass (omit to track the service value).
+- `action` (String) What to do with requests that carry an Authorization header. Wizard string id: headers.onAuthHeader.action. Valid values: remove, pass. Wizard default: pass (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/headers#on-authorization-header
 
 
 <a id="nestedatt--settings--headers--set_backend_headers"></a>
@@ -253,7 +303,7 @@ Required:
 
 Optional:
 
-- `enable_stale_if_error` (Boolean) Wizard setting highAvailability.enableStaleIfError.
+- `enable_stale_if_error` (Boolean) Keeps objects after their TTL and serves them when the origin is down. Wizard string id: highAvailability.enableStaleIfError. See https://www.varnish-cdn.com/docs/configuration/configuration/high-availability#stale-if-error
 - `stale_if_error` (Attributes) (see [below for nested schema](#nestedatt--settings--high_availability--stale_if_error))
 
 <a id="nestedatt--settings--high_availability--stale_if_error"></a>
@@ -261,7 +311,7 @@ Optional:
 
 Optional:
 
-- `keep_stale_duration` (String) Wizard setting highAvailability.staleIfError.keepStaleDuration.
+- `keep_stale_duration` (String) How long to keep stale objects, a duration such as 10m. Wizard string id: highAvailability.staleIfError.keepStaleDuration. See https://www.varnish-cdn.com/docs/configuration/configuration/high-availability#keep-stale-duration
 - `stale_revive` (Attributes) (see [below for nested schema](#nestedatt--settings--high_availability--stale_if_error--stale_revive))
 
 <a id="nestedatt--settings--high_availability--stale_if_error--stale_revive"></a>
@@ -269,9 +319,9 @@ Optional:
 
 Optional:
 
-- `enable` (Boolean) Wizard setting highAvailability.staleIfError.staleRevive.enable.
-- `grace` (String) Wizard setting highAvailability.staleIfError.staleRevive.grace.
-- `ttl` (String) Wizard setting highAvailability.staleIfError.staleRevive.ttl.
+- `enable` (Boolean) Serves stale objects again for a short time when the origin fails. Wizard string id: highAvailability.staleIfError.staleRevive.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/high-availability#stale-revive
+- `grace` (String) Grace (stale-while-revalidate) of a revived object, a duration such as 10m. Wizard string id: highAvailability.staleIfError.staleRevive.grace. See https://www.varnish-cdn.com/docs/configuration/configuration/high-availability#stale-revive-grace
+- `ttl` (String) TTL of a revived object, a duration such as 1m. Wizard string id: highAvailability.staleIfError.staleRevive.ttl. See https://www.varnish-cdn.com/docs/configuration/configuration/high-availability#stale-revive-ttl
 
 
 
@@ -289,20 +339,20 @@ Optional:
 Optional:
 
 - `imagetrans` (Attributes) (see [below for nested schema](#nestedatt--settings--optimisation--imageopt--imagetrans))
-- `quality` (Number) Wizard setting optimisation.imageopt.quality.
-- `webp` (Boolean) Wizard setting optimisation.imageopt.webp.
+- `quality` (Number) Image quality when converting to WebP, 0 to 100. Lower values give smaller files. Requires webp = true. Wizard string id: optimisation.imageopt.quality.
+- `webp` (Boolean) Converts images to WebP for browsers that support it. Wizard string id: optimisation.imageopt.webp. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#image-optimisation
 
 <a id="nestedatt--settings--optimisation--imageopt--imagetrans"></a>
 ### Nested Schema for `settings.optimisation.imageopt.imagetrans`
 
 Optional:
 
-- `allowed_dimensions` (List of String) Wizard setting optimisation.imageopt.imagetrans.allowedDimensions. Entries must not contain a comma.
-- `allowed_heights` (List of String) Wizard setting optimisation.imageopt.imagetrans.allowedHeights. Entries must not contain a comma.
-- `allowed_widths` (List of String) Wizard setting optimisation.imageopt.imagetrans.allowedWidths. Entries must not contain a comma.
-- `enable` (Boolean) Wizard setting optimisation.imageopt.imagetrans.enable.
-- `height_param` (String) Wizard setting optimisation.imageopt.imagetrans.heightParam.
-- `width_param` (String) Wizard setting optimisation.imageopt.imagetrans.widthParam.
+- `allowed_dimensions` (List of String) Allowed width and height pairs, such as 200x300. Requires imagetrans.enable and webp to be true. Wizard string id: optimisation.imageopt.imagetrans.allowedDimensions. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#allowed-dimensions
+- `allowed_heights` (List of String) Allowed heights for resizes that keep the aspect ratio. Requires imagetrans.enable and webp to be true. Wizard string id: optimisation.imageopt.imagetrans.allowedHeights. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#allowed-dimensions
+- `allowed_widths` (List of String) Allowed widths for resizes that keep the aspect ratio. Requires imagetrans.enable and webp to be true. Wizard string id: optimisation.imageopt.imagetrans.allowedWidths. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#allowed-dimensions
+- `enable` (Boolean) Resizes images at the edge to the size given in query parameters. Billed per transformation. Requires webp = true. Wizard string id: optimisation.imageopt.imagetrans.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#image-transformation
+- `height_param` (String) Query parameter that sets the image height. Requires imagetrans.enable and webp to be true. Wizard string id: optimisation.imageopt.imagetrans.heightParam. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#height-parameter
+- `width_param` (String) Query parameter that sets the image width. Requires imagetrans.enable and webp to be true. Wizard string id: optimisation.imageopt.imagetrans.widthParam. See https://www.varnish-cdn.com/docs/configuration/configuration/image-handling#width-parameter
 
 
 
@@ -343,7 +393,7 @@ Optional:
 
 Optional:
 
-- `action` (String) Wizard setting queryParams.removeQueryParameters.action. Valid values: redirect, continue, sort, off. Wizard default: sort (omit to track the service value).
+- `action` (String) What to do with query parameters before the cache lookup. redirect and continue remove them, redirect by redirecting the client. sort sorts them by name. Wizard string id: queryParams.removeQueryParameters.action. Valid values: redirect, continue, sort, off. Wizard default: sort (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/query-parameters#query-parameters
 
 
 
@@ -355,12 +405,13 @@ Optional:
 - `allow_list` (Attributes) (see [below for nested schema](#nestedatt--settings--security--allow_list))
 - `asn_filter` (Attributes) (see [below for nested schema](#nestedatt--settings--security--asn_filter))
 - `bot_protection` (Attributes) (see [below for nested schema](#nestedatt--settings--security--bot_protection))
-- `bot_verify_settings` (String) Wizard setting security.botVerifySettings. Valid values: enabled, disabled. Wizard default: enabled (omit to track the service value).
+- `bot_verify_settings` (String) Verifies the identity of known good bots. Wizard string id: security.botVerifySettings. Applies to the whole service, so it cannot be used in an override rule. Valid values: enabled, disabled. Wizard default: enabled (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#bot-verification
 - `deny_list` (Attributes) (see [below for nested schema](#nestedatt--settings--security--deny_list))
-- `enable_hotlink_protection` (Boolean) Wizard setting security.enableHotlinkProtection.
+- `edge_auth` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth))
+- `enable_hotlink_protection` (Boolean) Stops other sites from using your images and other files. Wizard string id: security.enableHotlinkProtection. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hotlink-protection
 - `hotlink_protection` (Attributes) (see [below for nested schema](#nestedatt--settings--security--hotlink_protection))
-- `hsts` (Boolean) Wizard setting security.hsts.
-- `https_redirect` (Boolean) Wizard setting security.httpsRedirect.
+- `hsts` (Boolean) Sends an HSTS header, which tells browsers to connect only over HTTPS. Wizard string id: security.hsts. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/security#enable-hsts
+- `https_redirect` (Boolean) Redirects HTTP requests to HTTPS. Wizard string id: security.httpsRedirect. See https://www.varnish-cdn.com/docs/configuration/configuration/security#https-redirect
 - `ratelimit` (Attributes) (see [below for nested schema](#nestedatt--settings--security--ratelimit))
 - `waf` (Attributes) (see [below for nested schema](#nestedatt--settings--security--waf))
 
@@ -369,8 +420,8 @@ Optional:
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.allowList.acl. Entries must not contain a comma.
-- `enable` (Boolean) Wizard setting security.allowList.enable.
+- `acl` (List of String) IP addresses and CIDR ranges of the allow list. A leading ! excludes an entry. Wizard string id: security.allowList.acl. Applies to the whole service, so it cannot be used in an override rule. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
+- `enable` (Boolean) Allows only clients in allow_list.acl. Others get status 403. Wizard string id: security.allowList.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
 
 
 <a id="nestedatt--settings--security--asn_filter"></a>
@@ -378,14 +429,14 @@ Optional:
 
 Optional:
 
-- `action` (String) Wizard setting security.asnFilter.action. Valid values: 429, 404, 403. Wizard default: 404 (omit to track the service value).
-- `allow_verified_bots` (Boolean) Wizard setting security.asnFilter.allowVerifiedBots.
-- `asn_allow_list` (List of String) Wizard setting security.asnFilter.asnAllowList. Entries must not contain a comma.
-- `asn_deny_list` (List of String) Wizard setting security.asnFilter.asnDenyList. Entries must not contain a comma.
-- `country_allow_list` (List of String) Wizard setting security.asnFilter.countryAllowList.
-- `country_deny_list` (List of String) Wizard setting security.asnFilter.countryDenyList.
-- `enable` (Boolean) Wizard setting security.asnFilter.enable.
-- `type` (String) Wizard setting security.asnFilter.type. Valid values: country_deny_list, country_allow_list, asn_deny_list, asn_allow_list. Wizard default: country_deny_list (omit to track the service value).
+- `action` (String) HTTP status code of filtered requests. Wizard string id: security.asnFilter.action. Valid values: 429, 404, 403. Wizard default: 404 (omit to track the service value).
+- `allow_verified_bots` (Boolean) Lets verified bots pass the filter. Wizard string id: security.asnFilter.allowVerifiedBots. See https://www.varnish-cdn.com/docs/configuration/configuration/security#asn-filter
+- `asn_allow_list` (List of String) ASNs allowed when type is asn_allow_list, such as AS1234. Wizard string id: security.asnFilter.asnAllowList. Entries must not contain a comma.
+- `asn_deny_list` (List of String) ASNs blocked when type is asn_deny_list, such as AS1234. Wizard string id: security.asnFilter.asnDenyList. Entries must not contain a comma.
+- `country_allow_list` (List of String) Countries allowed when type is country_allow_list, as ISO 3166-1 alpha-2 codes such as SE. Wizard string id: security.asnFilter.countryAllowList.
+- `country_deny_list` (List of String) Countries blocked when type is country_deny_list, as ISO 3166-1 alpha-2 codes such as SE. Wizard string id: security.asnFilter.countryDenyList.
+- `enable` (Boolean) Blocks requests from chosen countries or networks (ASNs). Wizard string id: security.asnFilter.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#asn-filter
+- `type` (String) Which list the filter uses. Wizard string id: security.asnFilter.type. Valid values: country_deny_list, country_allow_list, asn_deny_list, asn_allow_list. Wizard default: country_deny_list (omit to track the service value).
 
 
 <a id="nestedatt--settings--security--bot_protection"></a>
@@ -393,9 +444,9 @@ Optional:
 
 Optional:
 
-- `captcha_ttl` (String) Wizard setting security.botProtection.captchaTtl.
-- `mode` (String) Wizard setting security.botProtection.mode. Valid values: captcha, pow, both. Wizard default: both (omit to track the service value).
-- `vpow` (Boolean) Wizard setting security.botProtection.vpow.
+- `captcha_ttl` (String) How long a visitor stays cleared after solving the CAPTCHA, a duration such as 1h. Wizard string id: security.botProtection.captchaTtl. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/security#bot-protection-standard
+- `mode` (String) How suspected bots are challenged: a CAPTCHA, proof of work (pow), or both. Wizard string id: security.botProtection.mode. Applies to the whole service, so it cannot be used in an override rule. Valid values: captcha, pow, both. Wizard default: both (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#bot-protection-standard
+- `vpow` (Boolean) Turns on standard bot protection, which challenges suspected bots. A billed add-on. Wizard string id: security.botProtection.vpow. See https://www.varnish-cdn.com/docs/configuration/configuration/security#bot-protection-standard
 
 
 <a id="nestedatt--settings--security--deny_list"></a>
@@ -403,9 +454,41 @@ Optional:
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.denyList.acl. Entries must not contain a comma.
-- `action` (String) Wizard setting security.denyList.action. Valid values: 400, 403, 404. Wizard default: 403 (omit to track the service value).
-- `enable` (Boolean) Wizard setting security.denyList.enable.
+- `acl` (List of String) IP addresses and CIDR ranges of the deny list. A leading ! excludes an entry. Wizard string id: security.denyList.acl. Applies to the whole service, so it cannot be used in an override rule. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
+- `action` (String) HTTP status code of blocked clients. Wizard string id: security.denyList.action. Valid values: 400, 403, 404. Wizard default: 403 (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
+- `enable` (Boolean) Blocks clients in deny_list.acl. Wizard string id: security.denyList.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
+
+
+<a id="nestedatt--settings--security--edge_auth"></a>
+### Nested Schema for `settings.security.edge_auth`
+
+Optional:
+
+- `cat` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth--cat))
+- `hmac` (Attributes) (see [below for nested schema](#nestedatt--settings--security--edge_auth--hmac))
+
+<a id="nestedatt--settings--security--edge_auth--cat"></a>
+### Nested Schema for `settings.security.edge_auth.cat`
+
+Optional:
+
+- `enable` (Boolean) Requires a valid Common Access Token (CAT) on every request. Wizard string id: security.edgeAuth.cat.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#common-access-tokens
+- `query_param` (String) Query parameter with the token. Wizard string id: security.edgeAuth.cat.queryParam. See https://www.varnish-cdn.com/docs/configuration/configuration/security#common-access-tokens
+- `token_location` (String) Whether clients send the token in a header or in a query parameter. Wizard string id: security.edgeAuth.cat.tokenLocation. Valid values: header, query. Wizard default: header (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#common-access-tokens
+
+
+<a id="nestedatt--settings--security--edge_auth--hmac"></a>
+### Nested Schema for `settings.security.edge_auth.hmac`
+
+Optional:
+
+- `enable` (Boolean) Requires a valid timed HMAC signature on every request. Wizard string id: security.edgeAuth.hmac.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `mac_header` (String) Request header with the signature. Wizard string id: security.edgeAuth.hmac.macHeader. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `query_param` (String) Query parameter with the signature. Wizard string id: security.edgeAuth.hmac.queryParam. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `timestamp_header` (String) Request header with the signing timestamp. Wizard string id: security.edgeAuth.hmac.timestampHeader. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `token_location` (String) Whether clients send the signature in headers or in a query parameter. Wizard string id: security.edgeAuth.hmac.tokenLocation. Valid values: header, query. Wizard default: header (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+- `ttl` (Number) How long a signature stays valid, in seconds. At least 1. Wizard string id: security.edgeAuth.hmac.ttl. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hmac-tokens
+
 
 
 <a id="nestedatt--settings--security--hotlink_protection"></a>
@@ -413,7 +496,7 @@ Optional:
 
 Optional:
 
-- `friends` (List of String) Wizard setting security.hotlinkProtection.friends. Entries must not contain a comma.
+- `friends` (List of String) Host names of other sites allowed to use your files. Wizard string id: security.hotlinkProtection.friends. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/security#hotlink-friends
 
 
 <a id="nestedatt--settings--security--ratelimit"></a>
@@ -421,11 +504,11 @@ Optional:
 
 Optional:
 
-- `client_credit_limit` (String) Wizard setting security.ratelimit.clientCreditLimit.
-- `client_rate` (Number) Wizard setting security.ratelimit.clientRate. It is stored as a 32 bit float, so it keeps about 7 significant digits.
-- `enable` (Boolean) Wizard setting security.ratelimit.enable.
-- `fetch_credit_limit` (String) Wizard setting security.ratelimit.fetchCreditLimit.
-- `fetch_rate` (Number) Wizard setting security.ratelimit.fetchRate. It is stored as a 32 bit float, so it keeps about 7 significant digits.
+- `client_credit_limit` (String) How long a client can save unused requests for a burst, a duration such as 1m. Wizard string id: security.ratelimit.clientCreditLimit. Applies to the whole service, so it cannot be used in an override rule.
+- `client_rate` (Number) Requests per second a client may send. Wizard string id: security.ratelimit.clientRate. Applies to the whole service, so it cannot be used in an override rule. It is stored as a 32 bit float, so it keeps about 7 significant digits.
+- `enable` (Boolean) Limits the request rate of each client, for all requests and for requests that go to the origin. Wizard string id: security.ratelimit.enable. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/security#rate-limiting
+- `fetch_credit_limit` (String) How long a client can save unused origin requests for a burst, a duration such as 1m. Wizard string id: security.ratelimit.fetchCreditLimit. Applies to the whole service, so it cannot be used in an override rule.
+- `fetch_rate` (Number) Requests per second a client may send that go to the origin. Wizard string id: security.ratelimit.fetchRate. Applies to the whole service, so it cannot be used in an override rule. It is stored as a 32 bit float, so it keeps about 7 significant digits.
 
 
 <a id="nestedatt--settings--security--waf"></a>
@@ -433,20 +516,20 @@ Optional:
 
 Optional:
 
-- `atomic` (Boolean) Wizard setting security.waf.atomic.
+- `atomic` (Boolean) Turns on the advanced rule set from Atomicorp (Managed WAF - Advanced). A billed add-on. Wizard string id: security.waf.atomic. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/security#waf
 - `bypass` (Attributes) (see [below for nested schema](#nestedatt--settings--security--waf--bypass))
-- `enable` (Boolean) Wizard setting security.waf.enable.
-- `mode` (String) Wizard setting security.waf.mode. Valid values: detect, deny. Wizard default: deny (omit to track the service value).
-- `owasp` (Boolean) Wizard setting security.waf.owasp.
-- `skip_rule_id` (List of String) Wizard setting security.waf.skipRuleId. Entries must not contain a comma.
+- `enable` (Boolean) Turns on the web application firewall (WAF). Wizard string id: security.waf.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#waf
+- `mode` (String) In detect mode the WAF only logs requests that match its rules, in deny mode it blocks them. Wizard string id: security.waf.mode. Applies to the whole service, so it cannot be used in an override rule. Valid values: detect, deny. Wizard default: deny (omit to track the service value). See https://www.varnish-cdn.com/docs/configuration/configuration/security#waf
+- `owasp` (Boolean) Turns on the OWASP Core Rule Set (Managed WAF - Standard). Wizard string id: security.waf.owasp. Applies to the whole service, so it cannot be used in an override rule. See https://www.varnish-cdn.com/docs/configuration/configuration/security#waf
+- `skip_rule_id` (List of String) Ids of WAF rules to skip, to fix false positives. A blocked response names the rule in its X-WAF-Info header. Wizard string id: security.waf.skipRuleId. Applies to the whole service, so it cannot be used in an override rule. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/security#waf
 
 <a id="nestedatt--settings--security--waf--bypass"></a>
 ### Nested Schema for `settings.security.waf.bypass`
 
 Optional:
 
-- `acl` (List of String) Wizard setting security.waf.bypass.acl. Entries must not contain a comma.
-- `enable` (Boolean) Wizard setting security.waf.bypass.enable.
+- `acl` (List of String) IP addresses and CIDR ranges that skip the WAF. A leading ! excludes an entry. Wizard string id: security.waf.bypass.acl. Applies to the whole service, so it cannot be used in an override rule. Entries must not contain a comma. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
+- `enable` (Boolean) Lets clients in bypass.acl skip the WAF. Wizard string id: security.waf.bypass.enable. See https://www.varnish-cdn.com/docs/configuration/configuration/security#acls
 
 ## Import
 

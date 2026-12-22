@@ -294,7 +294,8 @@ func TestServiceCreateUpdateSetIdentity(t *testing.T) {
 	r := &cdnServiceResource{client: c}
 
 	plan := planOf(t, r, cdnServiceModel{
-		Settings: types.ObjectNull(cdnSettingsObjectType().AttrTypes),
+		Settings:  types.ObjectNull(cdnSettingsObjectType().AttrTypes),
+		Locations: types.SetNull(types.StringType),
 		Origins: []cdnOriginModel{{
 			Name: types.StringValue("o"), Host: types.StringValue("origin.example.com"), Port: types.Int64Value(443),
 			EnableTLS: types.BoolValue(false), HostHeader: types.StringValue(""), IsDefault: types.BoolValue(true),

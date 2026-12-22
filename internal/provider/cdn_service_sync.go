@@ -4,6 +4,8 @@
 package provider
 
 import (
+	"fmt"
+	"reflect"
 	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -22,7 +24,7 @@ func cdnDefaultOriginIndex(origins []client.ServiceOrigin) int {
 }
 
 func cdnOriginToAPI(m cdnOriginModel) client.ServiceOrigin {
-	return client.ServiceOrigin{
+	o := client.ServiceOrigin{
 		Name:             m.Name.ValueString(),
 		Host:             m.Host.ValueString(),
 		Port:             int(m.Port.ValueInt64()),
@@ -31,6 +33,30 @@ func cdnOriginToAPI(m cdnOriginModel) client.ServiceOrigin {
 		IsDefault:        m.IsDefault.ValueBool(),
 		AllowInsecureTLS: m.AllowInsecureTLS.ValueBool(),
 	}
+	// http is sent as omitted, which servers without S3 support also accept
+	if m.BackendType.ValueString() == client.OriginBackendS3 {
+		o.BackendType = client.OriginBackendS3
+	}
+	if m.S3 != nil {
+		o.S3 = cdnOriginS3ToAPI(*m.S3)
+	}
+	return o
+}
+
+func cdnOriginS3ToAPI(m cdnOriginS3Model) *client.ServiceOriginS3 {
+	s := &client.ServiceOriginS3{
+		Bucket:        m.Bucket.ValueString(),
+		Region:        m.Region.ValueString(),
+		Provider:      m.Provider.ValueString(),
+		AccessKeyID:   m.AccessKeyID.ValueString(),
+		IndexDocument: m.IndexDocument.ValueString(),
+		ErrorDocument: m.ErrorDocument.ValueString(),
+	}
+	if !m.ErrorDocumentMaxAge.IsNull() && !m.ErrorDocumentMaxAge.IsUnknown() {
+		maxAge := int(m.ErrorDocumentMaxAge.ValueInt64())
+		s.ErrorDocumentMaxAge = &maxAge
+	}
+	return s
 }
 
 func cdnOriginsToAPI(ms []cdnOriginModel) []client.ServiceOrigin {
@@ -41,8 +67,9 @@ func cdnOriginsToAPI(ms []cdnOriginModel) []client.ServiceOrigin {
 	return out
 }
 
-func cdnOriginToModel(o client.ServiceOrigin) cdnOriginModel {
-	return cdnOriginModel{
+// cdnOriginToModel maps an origin. prior is the state origin with the same name, or nil.
+func cdnOriginToModel(o client.ServiceOrigin, prior *cdnOriginModel) cdnOriginModel {
+	m := cdnOriginModel{
 		Name:             types.StringValue(o.Name),
 		Host:             types.StringValue(o.Host),
 		Port:             types.Int64Value(int64(o.Port)),
@@ -50,7 +77,49 @@ func cdnOriginToModel(o client.ServiceOrigin) cdnOriginModel {
 		HostHeader:       types.StringValue(o.HostHeader),
 		IsDefault:        types.BoolValue(o.IsDefault),
 		AllowInsecureTLS: types.BoolValue(o.AllowInsecureTLS),
+		BackendType:      types.StringValue(o.BackendType),
 	}
+	// S3 origins have no port
+	if o.Port == 0 {
+		m.Port = types.Int64Null()
+	}
+	// older servers do not send it
+	if o.BackendType == "" {
+		m.BackendType = types.StringValue(client.OriginBackendHTTP)
+	}
+	if o.S3 != nil {
+		var p *cdnOriginS3Model
+		if prior != nil {
+			p = prior.S3
+		}
+		m.S3 = cdnOriginS3ToModel(*o.S3, p)
+	}
+	return m
+}
+
+func cdnOriginS3ToModel(s client.ServiceOriginS3, prior *cdnOriginS3Model) *cdnOriginS3Model {
+	m := &cdnOriginS3Model{
+		Bucket:              types.StringValue(s.Bucket),
+		Region:              types.StringValue(s.Region),
+		Provider:            types.StringValue(s.Provider),
+		AccessKeyID:         nullIfEmpty(s.AccessKeyID),
+		SecretWO:            types.StringNull(),
+		SecretWOVersion:     types.Int64Null(),
+		IndexDocument:       nullIfEmpty(s.IndexDocument),
+		ErrorDocument:       nullIfEmpty(s.ErrorDocument),
+		ErrorDocumentMaxAge: types.Int64Null(),
+	}
+	if s.ErrorDocumentMaxAge != nil {
+		m.ErrorDocumentMaxAge = types.Int64Value(int64(*s.ErrorDocumentMaxAge))
+	}
+	// the API has no secret version, and an access key id the config leaves out stays unmanaged
+	if prior != nil {
+		m.SecretWOVersion = prior.SecretWOVersion
+		if prior.AccessKeyID.IsNull() {
+			m.AccessKeyID = types.StringNull()
+		}
+	}
+	return m
 }
 
 func cdnDomainToAPI(m cdnDomainModel, id int) client.Domain {
@@ -106,13 +175,13 @@ func cdnOrderedOrigins(prior []cdnOriginModel, server []client.ServiceOrigin) []
 	for _, p := range prior {
 		name := p.Name.ValueString()
 		if o, ok := byName[name]; ok && !used[name] {
-			out = append(out, cdnOriginToModel(o))
+			out = append(out, cdnOriginToModel(o, &p))
 			used[name] = true
 		}
 	}
 	for _, o := range server {
 		if !used[o.Name] {
-			out = append(out, cdnOriginToModel(o))
+			out = append(out, cdnOriginToModel(o, nil))
 			used[o.Name] = true
 		}
 	}
@@ -158,19 +227,71 @@ func cdnOrderedDomains(prior []cdnDomainModel, server []client.Domain) []cdnDoma
 	return out
 }
 
-// cdnOriginsChanged reports whether the desired origin set differs from state.
-func cdnOriginsChanged(state, plan []cdnOriginModel) bool {
-	a := cdnOriginsToAPI(state)
-	b := cdnOriginsToAPI(plan)
-	if len(a) != len(b) {
-		return true
-	}
-	for i := range a {
-		if a[i] != b[i] {
+func cdnHasS3Origin(origins []client.ServiceOrigin) bool {
+	for _, o := range origins {
+		if o.BackendType == client.OriginBackendS3 {
 			return true
 		}
 	}
 	return false
+}
+
+// cdnS3SecretsToSend returns the configured S3 secrets to write, by origin name.
+// A secret is sent unless state has the origin with the same access key id and
+// secret version. The API keeps the stored secret when it gets "".
+func cdnS3SecretsToSend(config, state []cdnOriginModel) map[string]string {
+	prior := make(map[string]*cdnOriginS3Model, len(state))
+	for _, o := range state {
+		if o.S3 != nil {
+			prior[o.Name.ValueString()] = o.S3
+		}
+	}
+
+	out := map[string]string{}
+	for _, o := range config {
+		if o.S3 == nil || o.S3.SecretWO.IsNull() || o.S3.SecretWO.IsUnknown() {
+			continue
+		}
+		name := o.Name.ValueString()
+		if p, ok := prior[name]; ok && p.AccessKeyID.Equal(o.S3.AccessKeyID) && p.SecretWOVersion.Equal(o.S3.SecretWOVersion) {
+			continue
+		}
+		out[name] = o.S3.SecretWO.ValueString()
+	}
+	return out
+}
+
+// cdnSetS3Secrets writes secrets into the S3 origins they belong to.
+func cdnSetS3Secrets(origins []client.ServiceOrigin, secrets map[string]string) {
+	for i := range origins {
+		if s, ok := secrets[origins[i].Name]; ok && origins[i].S3 != nil {
+			origins[i].S3.SecretAccessKey = s
+		}
+	}
+}
+
+// cdnCheckS3Origins reports an S3 origin the API stored as http, which an API
+// without S3 support does with the fields it does not know.
+func cdnCheckS3Origins(planned, stored []client.ServiceOrigin) error {
+	byName := make(map[string]client.ServiceOrigin, len(stored))
+	for _, o := range stored {
+		byName[o.Name] = o
+	}
+	for _, p := range planned {
+		if p.BackendType != client.OriginBackendS3 {
+			continue
+		}
+		if o, ok := byName[p.Name]; !ok || o.BackendType != client.OriginBackendS3 || o.S3 == nil {
+			return fmt.Errorf("the API does not support S3 origins: origin %q was not stored as an S3 origin", p.Name)
+		}
+	}
+	return nil
+}
+
+// cdnOriginsChanged reports whether the desired origin set differs from state.
+func cdnOriginsChanged(state, plan []cdnOriginModel) bool {
+	// DeepEqual, since S3 is a pointer
+	return !reflect.DeepEqual(cdnOriginsToAPI(state), cdnOriginsToAPI(plan))
 }
 
 type cdnDomainUpdate struct {

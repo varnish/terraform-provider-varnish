@@ -80,6 +80,27 @@
             "ruleJsonPath": "uncacheable"
           },
           {
+            "type": "select",
+            "stringId": "general.debugMode",
+            "name": "wizard.steps.general.fields.debugMode.name",
+            "description": "wizard.steps.general.fields.debugMode.description",
+            "longDescription": "wizard.steps.general.fields.debugMode.longDescription",
+            "docs": "/docs/configuration/configuration/general#debug-mode",
+            "valueOptions": [
+              {
+                "value": "disable",
+                "label": "wizard.steps.general.fields.debugMode.option.disable"
+              },
+              {
+                "value": "enable",
+                "label": "wizard.steps.general.fields.debugMode.option.enable"
+              }
+            ],
+            "value": 0,
+            "settingsKey": "cdn_error_header",
+            "global": true
+          },
+          {
             "type": "boolean",
             "stringId": "general.enableCacheableTTLOverride",
             "name": "wizard.steps.general.fields.enableCacheableTTLOverride.name",
@@ -540,7 +561,7 @@
             "docs": "/docs/configuration/configuration/headers#set-response-headers",
             "value": [],
             "ruleJsonPath": "deliver_set_headers",
-            "maxSize": 16,
+            "maxSize": 5,
             "subFields": [
               {
                 "type": "text",
@@ -1248,6 +1269,180 @@
                 ]
               }
             ]
+          },
+          {
+            "type": "boolean",
+            "stringId": "security.edgeAuth.hmac.enable",
+            "name": "wizard.steps.security.fields.edgeAuth.hmac.enable.name",
+            "description": "wizard.steps.security.fields.edgeAuth.hmac.enable.description",
+            "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.enable.longDescription",
+            "docs": "/docs/configuration/configuration/security#hmac-tokens",
+            "value": false,
+            "conditionalFields": [
+              {
+                "type": "integer",
+                "stringId": "security.edgeAuth.hmac.ttl",
+                "name": "wizard.steps.security.fields.edgeAuth.hmac.ttl.name",
+                "description": "wizard.steps.security.fields.edgeAuth.hmac.ttl.description",
+                "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.ttl.longDescription",
+                "docs": "/docs/configuration/configuration/security#hmac-tokens",
+                "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.ttl.regexErrorHint",
+                "value": 60,
+                "ruleJsonPath": "hmac_auth.ttl",
+                "conditionValue": [
+                  true
+                ],
+                "minSize": 1
+              },
+              {
+                "type": "select",
+                "stringId": "security.edgeAuth.hmac.tokenLocation",
+                "name": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.name",
+                "description": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.description",
+                "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.longDescription",
+                "docs": "/docs/configuration/configuration/security#hmac-tokens",
+                "valueOptions": [
+                  {
+                    "value": "header",
+                    "label": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.option.header"
+                  },
+                  {
+                    "value": "query",
+                    "label": "wizard.steps.security.fields.edgeAuth.hmac.tokenLocation.option.query"
+                  }
+                ],
+                "value": 0,
+                "conditionValue": [
+                  true
+                ],
+                "conditionalFields": [
+                  {
+                    "type": "text",
+                    "stringId": "security.edgeAuth.hmac.timestampHeader",
+                    "name": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.name",
+                    "description": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.description",
+                    "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
+                    "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.regexErrorHint",
+                    "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.timestampHeader.placeholderText",
+                    "validationRegex": "header_key_regex",
+                    "value": "timestamp",
+                    "ruleJsonPath": "hmac_auth.timestamp_header",
+                    "conditionValue": [
+                      0
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "stringId": "security.edgeAuth.hmac.macHeader",
+                    "name": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.name",
+                    "description": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.description",
+                    "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
+                    "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.regexErrorHint",
+                    "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.macHeader.placeholderText",
+                    "validationRegex": "header_key_regex",
+                    "value": "mac",
+                    "ruleJsonPath": "hmac_auth.mac_header",
+                    "conditionValue": [
+                      0
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "stringId": "security.edgeAuth.hmac.queryParam",
+                    "name": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.name",
+                    "description": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.description",
+                    "longDescription": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.longDescription",
+                    "docs": "/docs/configuration/configuration/security#hmac-tokens",
+                    "regexErrorHint": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.regexErrorHint",
+                    "placeholderText": "wizard.steps.security.fields.edgeAuth.hmac.queryParam.placeholderText",
+                    "validationRegex": "url_param_regex",
+                    "value": "verify",
+                    "ruleJsonPath": "hmac_auth.query_param",
+                    "conditionValue": [
+                      1
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "boolean",
+            "stringId": "security.edgeAuth.cat.enable",
+            "name": "wizard.steps.security.fields.edgeAuth.cat.enable.name",
+            "description": "wizard.steps.security.fields.edgeAuth.cat.enable.description",
+            "longDescription": "wizard.steps.security.fields.edgeAuth.cat.enable.longDescription",
+            "docs": "/docs/configuration/configuration/security#common-access-tokens",
+            "value": false,
+            "conditionalFields": [
+              {
+                "type": "select",
+                "stringId": "security.edgeAuth.cat.tokenLocation",
+                "name": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.name",
+                "description": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.description",
+                "longDescription": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.longDescription",
+                "docs": "/docs/configuration/configuration/security#common-access-tokens",
+                "valueOptions": [
+                  {
+                    "value": "header",
+                    "label": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.option.header"
+                  },
+                  {
+                    "value": "query",
+                    "label": "wizard.steps.security.fields.edgeAuth.cat.tokenLocation.option.query"
+                  }
+                ],
+                "value": 0,
+                "ruleJsonPath": "cat_auth.mode",
+                "conditionValue": [
+                  true
+                ],
+                "conditionalFields": [
+                  {
+                    "type": "text",
+                    "stringId": "security.edgeAuth.cat.queryParam",
+                    "name": "wizard.steps.security.fields.edgeAuth.cat.queryParam.name",
+                    "description": "wizard.steps.security.fields.edgeAuth.cat.queryParam.description",
+                    "longDescription": "wizard.steps.security.fields.edgeAuth.cat.queryParam.longDescription",
+                    "docs": "/docs/configuration/configuration/security#common-access-tokens",
+                    "regexErrorHint": "wizard.steps.security.fields.edgeAuth.cat.queryParam.regexErrorHint",
+                    "placeholderText": "wizard.steps.security.fields.edgeAuth.cat.queryParam.placeholderText",
+                    "validationRegex": "url_param_regex",
+                    "value": "CAT",
+                    "ruleJsonPath": "cat_auth.query_param",
+                    "conditionValue": [
+                      1
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "secret",
+            "stringId": "security.edgeAuth.hmacKey",
+            "name": "wizard.steps.security.fields.edgeAuth.hmacKey.name",
+            "description": "wizard.steps.security.fields.edgeAuth.hmacKey.description",
+            "longDescription": "wizard.steps.security.fields.edgeAuth.hmacKey.longDescription",
+            "docs": "/docs/configuration/configuration/security#hmac-tokens",
+            "placeholderText": "wizard.steps.security.fields.edgeAuth.hmacKey.placeholderText",
+            "value": "",
+            "settingsKey": "hmac_auth_key",
+            "global": true
+          },
+          {
+            "type": "secret",
+            "stringId": "security.edgeAuth.catKeyset",
+            "name": "wizard.steps.security.fields.edgeAuth.catKeyset.name",
+            "description": "wizard.steps.security.fields.edgeAuth.catKeyset.description",
+            "longDescription": "wizard.steps.security.fields.edgeAuth.catKeyset.longDescription",
+            "docs": "/docs/configuration/configuration/security#common-access-tokens",
+            "placeholderText": "wizard.steps.security.fields.edgeAuth.catKeyset.placeholderText",
+            "value": "",
+            "settingsKey": "cat_auth_cose_keyset",
+            "global": true
           }
         ]
       },

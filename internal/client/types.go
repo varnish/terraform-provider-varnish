@@ -92,6 +92,35 @@ type ServiceOrigin struct {
 	HostHeader       string `json:"hostHeader"`
 	IsDefault        bool   `json:"isDefault"`
 	AllowInsecureTLS bool   `json:"allowInsecureTLS"`
+	// omitted means http, also on servers without S3 support
+	BackendType string           `json:"backendType,omitempty"`
+	S3          *ServiceOriginS3 `json:"s3,omitempty"`
+}
+
+// Origin backend types. An empty BackendType is http.
+const (
+	OriginBackendHTTP = "http"
+	OriginBackendS3   = "s3"
+)
+
+// S3 providers of an S3 origin. The API defaults an empty one to aws.
+const (
+	S3ProviderAWS    = "aws"
+	S3ProviderGCP    = "gcp"
+	S3ProviderCustom = "custom"
+)
+
+// ServiceOriginS3 is the bucket behind an S3 origin.
+type ServiceOriginS3 struct {
+	Bucket      string `json:"bucket"`
+	Region      string `json:"region"`
+	Provider    string `json:"provider"`
+	AccessKeyID string `json:"accessKeyId,omitempty"`
+	// write-only: an empty value keeps the stored secret of the origin with the same name
+	SecretAccessKey     string `json:"secretAccessKey,omitempty"`
+	IndexDocument       string `json:"indexDocument,omitempty"`
+	ErrorDocument       string `json:"errorDocument,omitempty"`
+	ErrorDocumentMaxAge *int   `json:"errorDocumentMaxAge,omitempty"`
 }
 
 // ServiceWizard is the create-service payload.
@@ -99,6 +128,34 @@ type ServiceWizard struct {
 	Origins                []ServiceOrigin `json:"origins"`
 	WizardAnswerTemplateID int             `json:"wizardAnswerTemplateId"`
 	Domains                []Domain        `json:"domains"`
+	Locations              []string        `json:"locations,omitempty"`
+}
+
+// LocationRef is a location a service can be served from.
+type LocationRef struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind,omitempty"`
+	Country string `json:"country,omitempty"`
+}
+
+// ServiceLocations is the set of locations chosen for a service. No locations means no restriction.
+type ServiceLocations struct {
+	Locations []LocationRef          `json:"locations"`
+	State     string                 `json:"state"`
+	Available []LocationAvailability `json:"available"`
+	// why the service cannot choose locations, empty when it can
+	Reason string `json:"reason,omitempty"`
+}
+
+// LocationAvailability says whether a service can be served from a location now.
+type LocationAvailability struct {
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+}
+
+// serviceLocationsRequest chooses a service's locations by name.
+type serviceLocationsRequest struct {
+	Locations []string `json:"locations"`
 }
 
 // Domain is one hostname served by a service.

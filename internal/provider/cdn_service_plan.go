@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -21,6 +20,10 @@ const (
 	cdnDeployedAttrName = "deployed"
 	cdnDomainAttrName   = "domain"
 	cdnSettingsAttrName = "settings"
+
+	cdnLocationsAttrName     = "locations"
+	cdnLocationStateAttrName = "location_state"
+	cdnOriginS3AttrName      = "s3"
 )
 
 // ModifyPlan keeps computed values an update does not change, so the plan shows only real changes.
@@ -34,6 +37,7 @@ func (r *cdnServiceResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	cdnWarnKeptS3Credentials(ctx, req.Config, state.Origins, &resp.Diagnostics)
 
 	planned, ok := cdnDomainList(ctx, req.Plan, &resp.Diagnostics)
 	configured, cok := cdnDomainList(ctx, req.Config, &resp.Diagnostics)
@@ -56,6 +60,60 @@ func (r *cdnServiceResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if status.IsUnknown() && !deployed.IsUnknown() && deployed.Equal(state.Deployed) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(cdnStatusAttrName), state.Status)...)
 	}
+
+	var locations types.Set
+	var locationState types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(cdnLocationsAttrName), &locations)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(cdnLocationStateAttrName), &locationState)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if locationState.IsUnknown() && !locations.IsUnknown() && locations.Equal(state.Locations) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(cdnLocationStateAttrName), state.LocationState)...)
+	}
+}
+
+// cdnWarnKeptS3Credentials warns when the configuration drops an S3 access key
+// id that state has. The API cannot clear credentials, so the stored pair stays.
+func cdnWarnKeptS3Credentials(ctx context.Context, config attrGetter, state []cdnOriginModel, diags *diag.Diagnostics) {
+	configured, ok := cdnOriginList(ctx, config, diags)
+	if !ok {
+		return
+	}
+	stored := make(map[string]bool, len(state))
+	for _, o := range state {
+		if o.S3 != nil && !o.S3.AccessKeyID.IsNull() {
+			stored[o.Name.ValueString()] = true
+		}
+	}
+	for i, o := range configured {
+		if o.S3 != nil && o.S3.AccessKeyID.IsNull() && stored[o.Name.ValueString()] {
+			diags.AddAttributeWarning(path.Root("origin").AtListIndex(i).AtName(cdnOriginS3AttrName).AtName("access_key_id"),
+				"S3 credentials are kept",
+				"the API cannot clear the credentials of an S3 origin, so removing access_key_id keeps the stored key pair in use.")
+		}
+	}
+}
+
+// cdnOriginList reads the origin blocks. It returns false while the list, an
+// element or its s3 block is unknown, as with a dynamic block over unknown variables.
+func cdnOriginList(ctx context.Context, data attrGetter, diags *diag.Diagnostics) ([]cdnOriginModel, bool) {
+	var list types.List
+	diags.Append(data.GetAttribute(ctx, path.Root("origin"), &list)...)
+	if diags.HasError() || list.IsNull() || list.IsUnknown() {
+		return nil, false
+	}
+	for _, e := range list.Elements() {
+		obj, _ := e.(types.Object)
+		if s3, ok := obj.Attributes()[cdnOriginS3AttrName]; e.IsUnknown() || (ok && s3.IsUnknown()) {
+			return nil, false
+		}
+	}
+
+	var out []cdnOriginModel
+	diags.Append(list.ElementsAs(ctx, &out, false)...)
+	return out, !diags.HasError()
 }
 
 // attrGetter is a tfsdk.Plan or tfsdk.Config.
@@ -142,6 +200,7 @@ func cdnKeepPlanned(config, plan cdnServiceModel, applied *cdnServiceModel) {
 	applied.OriginSecret = knownOr(plan.OriginSecret, applied.OriginSecret)
 	applied.CreatedAt = knownOr(plan.CreatedAt, applied.CreatedAt)
 	applied.Deployed = unsetOr(config.Deployed, plan.Deployed, applied.Deployed)
+	applied.LocationState = knownOr(plan.LocationState, applied.LocationState)
 
 	planByKey := cdnDomainsByKey(plan.Domains)
 	configByKey := cdnDomainsByKey(config.Domains)
@@ -196,11 +255,4 @@ func cdnSettingsKeepPlanned(ctx context.Context, config, plan, applied attr.Valu
 	obj, d := types.ObjectValue(a.AttributeTypes(ctx), attrs)
 	diags.Append(d...)
 	return obj
-}
-
-// cdnConfigSettings reads the settings the configuration sets.
-func cdnConfigSettings(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) types.Object {
-	var settings types.Object
-	diags.Append(config.GetAttribute(ctx, path.Root(cdnSettingsAttrName), &settings)...)
-	return settings
 }

@@ -1,3 +1,45 @@
+## 0.3.0 (2026-12-21)
+
+BREAKING CHANGES:
+
+* `varnish_cdn_service`: An override rule for a setting that applies to the whole
+  service (such as `security.waf.mode`) is now rejected at plan time. Newer APIs
+  drop such rules, which makes the apply fail with an inconsistent result. Remove
+  such rules from `settings.overrides` and set the value in `settings` instead.
+
+FEATURES:
+
+* `varnish_cdn_service`: Wizard settings follow wizard version 27. New settings
+  `settings.general.debug_mode` and `settings.security.edge_auth` (HMAC and CAT
+  edge authentication). The keys are the write-only attributes
+  `edge_auth_hmac_key_wo` and `edge_auth_cat_keyset_wo`, which need Terraform 1.11+
+  or OpenTofu 1.11+. They are never stored in state. They are sent on create and
+  when `edge_auth_hmac_key_wo_version` or `edge_auth_cat_keyset_wo_version` changes.
+  Services on wizard version 26 keep working.
+* `varnish_cdn_service`: S3 buckets as origins, with `origin.backend_type = "s3"` and
+  an `origin.s3` block. `port` is now optional, and is still required for http
+  origins. The secret is the write-only `s3.secret_access_key_wo`, never stored in
+  state. It is sent for a new origin, and when `s3.access_key_id` or
+  `s3.secret_access_key_wo_version` changes. On update, an API without S3 support
+  is refused before any change. On create, the service is rolled back.
+* `varnish_cdn_service`: New attribute `locations`, the locations the service is
+  served from, and the computed `location_state`. APIs without location support
+  report an empty set and reject a non-empty one.
+* **New data source:** `varnish_cdn_locations`, the locations a service can choose.
+
+IMPROVEMENTS:
+
+* `varnish_cdn_service`: Every `settings` field and edge authentication key now says
+  what it does and links to its page in the Varnish CDN documentation, where there
+  is one.
+* New guides: getting started, settings and overrides, WAF, secrets, S3 origins and
+  service locations.
+
+BUG FIXES:
+
+* `varnish_cdn_service`: Origins keep their S3 settings when read, so an origin update
+  no longer turns an S3 origin created in the UI into an http origin.
+
 ## 0.2.0 (2026-11-02)
   
 FEATURES:

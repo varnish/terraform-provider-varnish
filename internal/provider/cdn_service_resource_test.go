@@ -144,7 +144,7 @@ func TestApplySettings_SkipsWriteWhenUnchanged(t *testing.T) {
 		settingsObjectWith(t, "general.uncacheable", types.BoolValue(false)),
 	} {
 		methods = nil
-		if _, diags := r.applySettings(context.Background(), 7, obj); diags.HasError() {
+		if _, diags := r.applySettings(context.Background(), 7, obj, nil); diags.HasError() {
 			t.Fatalf("applySettings: %v", diags.Errors())
 		}
 		if want := []string{http.MethodGet}; !slices.Equal(methods, want) {
@@ -165,12 +165,30 @@ func TestApplySettings_RejectsMissingSetting(t *testing.T) {
 	r := &cdnServiceResource{client: client.New(client.Config{Endpoint: srv.URL, AccessToken: "test-token"})}
 
 	obj := settingsObjectWith(t, "general.urlRewrite", types.StringValue("/new"))
-	_, diags := r.applySettings(context.Background(), 7, obj)
+	_, diags := r.applySettings(context.Background(), 7, obj, nil)
 	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "general.urlRewrite") {
 		t.Fatalf("want an error naming general.urlRewrite, got %v", diags)
 	}
 	if want := []string{http.MethodGet}; !slices.Equal(methods, want) {
 		t.Errorf("methods = %v, want %v", methods, want)
+	}
+}
+
+// A wizard secret the service's wizard version lacks is named by its attribute.
+func TestApplySettings_RejectsMissingSecret(t *testing.T) {
+	body := strings.Replace(wizardDefaultSettings, `    "security.edgeAuth.hmacKey": "",`+"\n", "", 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	r := &cdnServiceResource{client: client.New(client.Config{Endpoint: srv.URL, AccessToken: "test-token"})}
+
+	_, diags := r.applySettings(context.Background(), 7, types.ObjectNull(cdnSettingsObjectType().AttrTypes), map[string]any{wireHMACKey: "k1"})
+	if !diags.HasError() {
+		t.Fatal("want an error for a secret the wizard version lacks")
+	}
+	if detail := diags.Errors()[0].Detail(); !strings.Contains(detail, cdnHMACKeyAttrName) || strings.Contains(detail, wireHMACKey) {
+		t.Errorf("error must name %s, not the string id: %s", cdnHMACKeyAttrName, detail)
 	}
 }
 
@@ -181,7 +199,7 @@ func TestApplySettings_WritesFullDocument(t *testing.T) {
 	r := &cdnServiceResource{client: client.New(client.Config{Endpoint: srv.URL, AccessToken: "test-token"})}
 
 	obj := settingsObjectWith(t, "general.uncacheable", types.BoolValue(true))
-	if _, diags := r.applySettings(context.Background(), 7, obj); diags.HasError() {
+	if _, diags := r.applySettings(context.Background(), 7, obj, nil); diags.HasError() {
 		t.Fatalf("applySettings: %v", diags.Errors())
 	}
 
@@ -224,6 +242,7 @@ func originValue(t *testing.T, list tftypes.List, name string, isDefault bool) t
 		vals[n] = tftypes.NewValue(at, nil)
 	}
 	vals["name"] = tftypes.NewValue(tftypes.String, name)
+	vals["port"] = tftypes.NewValue(tftypes.Number, 443)
 	vals["is_default"] = tftypes.NewValue(tftypes.Bool, isDefault)
 	return tftypes.NewValue(elem, vals)
 }

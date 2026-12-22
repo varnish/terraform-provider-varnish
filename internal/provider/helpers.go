@@ -29,6 +29,24 @@ func tfListToStrings(ctx context.Context, l types.List) ([]string, diag.Diagnost
 	return out, diags
 }
 
+// tfSetToStrings converts a Terraform set value to a Go string slice.
+func tfSetToStrings(ctx context.Context, s types.Set) ([]string, diag.Diagnostics) {
+	var out []string
+	if s.IsNull() || s.IsUnknown() {
+		return out, nil
+	}
+	diags := s.ElementsAs(ctx, &out, false)
+	return out, diags
+}
+
+// nullIfEmpty maps "" to null, for optional API strings where empty means unset.
+func nullIfEmpty(s string) types.String {
+	if s == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(s)
+}
+
 // timeToRFC3339 renders a timestamp as an RFC3339 string, or "" when zero.
 func timeToRFC3339(t time.Time) string {
 	if t.IsZero() {

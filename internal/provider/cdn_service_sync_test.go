@@ -4,6 +4,8 @@
 package provider
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -20,6 +22,7 @@ func origin(name, host string, def bool) cdnOriginModel {
 		HostHeader:       types.StringValue(""),
 		IsDefault:        types.BoolValue(def),
 		AllowInsecureTLS: types.BoolValue(false),
+		BackendType:      types.StringValue(client.OriginBackendHTTP),
 	}
 }
 
@@ -265,5 +268,215 @@ func TestDiffDomains_UnknownCertKeepsState(t *testing.T) {
 	}
 	if !got.toUpdate[0].plan.CertID.Equal(types.Int64Value(5)) {
 		t.Errorf("cert_id = %v, want the one in state", got.toUpdate[0].plan.CertID)
+	}
+}
+
+func s3Origin(secret string) cdnOriginModel {
+	o := origin("bucket", "assets.s3.eu-north-1.amazonaws.com", false)
+	o.Port = types.Int64Null()
+	o.EnableTLS = types.BoolValue(true)
+	o.BackendType = types.StringValue(client.OriginBackendS3)
+	o.S3 = &cdnOriginS3Model{
+		Bucket:              types.StringValue("assets"),
+		Region:              types.StringValue("eu-north-1"),
+		Provider:            types.StringValue(client.S3ProviderAWS),
+		AccessKeyID:         types.StringValue("AKID"),
+		SecretWO:            nullIfEmpty(secret),
+		SecretWOVersion:     types.Int64Null(),
+		IndexDocument:       types.StringValue("index.html"),
+		ErrorDocument:       types.StringValue("/404.html"),
+		ErrorDocumentMaxAge: types.Int64Value(0),
+	}
+	return o
+}
+
+// An S3 origin survives a write and a read. The secret version, which the API
+// does not have, is kept from state.
+func TestOriginS3RoundTrip(t *testing.T) {
+	planned := s3Origin("")
+	planned.S3.SecretWOVersion = types.Int64Value(1)
+
+	sent := cdnOriginToAPI(planned)
+	if sent.BackendType != client.OriginBackendS3 || sent.S3 == nil || sent.S3.SecretAccessKey != "" ||
+		sent.S3.ErrorDocumentMaxAge == nil || *sent.S3.ErrorDocumentMaxAge != 0 || sent.Port != 0 {
+		t.Fatalf("sent = %+v %+v", sent, sent.S3)
+	}
+
+	read := sent
+	got := cdnOrderedOrigins([]cdnOriginModel{planned}, []client.ServiceOrigin{read})
+	if len(got) != 1 || !reflect.DeepEqual(got[0], planned) {
+		t.Errorf("read back %+v %+v, want %+v %+v", got[0], got[0].S3, planned, planned.S3)
+	}
+
+	// import: no state to take the version from
+	imported := cdnOrderedOrigins(nil, []client.ServiceOrigin{read})
+	if !imported[0].S3.SecretWO.IsNull() || !imported[0].S3.SecretWOVersion.IsNull() || imported[0].S3.AccessKeyID.ValueString() != "AKID" {
+		t.Errorf("imported s3 = %+v", imported[0].S3)
+	}
+
+	// an access key id the config leaves out stays unmanaged
+	unmanaged := s3Origin("")
+	unmanaged.S3.AccessKeyID = types.StringNull()
+	got = cdnOrderedOrigins([]cdnOriginModel{unmanaged}, []client.ServiceOrigin{read})
+	if !got[0].S3.AccessKeyID.IsNull() {
+		t.Errorf("access_key_id = %v, want null", got[0].S3.AccessKeyID)
+	}
+}
+
+// A 0.2.0 http origin, read from an API that may not send backendType, keeps its shape.
+func TestOriginLegacyHTTP(t *testing.T) {
+	legacy := origin("o", "origin.example.com", true)
+	legacy.Port = types.Int64Value(443)
+	legacy.BackendType = types.StringNull()
+
+	for _, backendType := range []string{"", client.OriginBackendHTTP} {
+		server := []client.ServiceOrigin{{Name: "o", Host: "origin.example.com", Port: 443, IsDefault: true, BackendType: backendType}}
+		got := cdnOrderedOrigins([]cdnOriginModel{legacy}, server)
+		if got[0].BackendType.ValueString() != client.OriginBackendHTTP || got[0].S3 != nil || got[0].Port.ValueInt64() != 443 {
+			t.Errorf("backendType %q: origin = %+v", backendType, got[0])
+		}
+		if cdnOriginsChanged([]cdnOriginModel{legacy}, got) {
+			t.Errorf("backendType %q: a refresh of a legacy origin must not count as an origin change", backendType)
+		}
+	}
+
+	if sent := cdnOriginToAPI(legacy); sent.BackendType != "" || sent.S3 != nil {
+		t.Errorf("an http origin must be sent without backendType and s3: %+v", sent)
+	}
+}
+
+func TestOriginsChangedS3(t *testing.T) {
+	a, b := s3Origin("x"), s3Origin("x")
+	if cdnOriginsChanged([]cdnOriginModel{a}, []cdnOriginModel{b}) {
+		t.Error("equal S3 origins in separate structs must not count as changed")
+	}
+	b.S3.Region = types.StringValue("eu-west-1")
+	if !cdnOriginsChanged([]cdnOriginModel{a}, []cdnOriginModel{b}) {
+		t.Error("a region change must count as changed")
+	}
+}
+
+func TestCheckOrigin(t *testing.T) {
+	httpNoPort := origin("o", "h", true)
+	httpNoPort.Port = types.Int64Null()
+	httpWithS3 := origin("o", "h", true)
+	httpWithS3.S3 = s3Origin("").S3
+	s3NoBlock := s3Origin("")
+	s3NoBlock.S3 = nil
+	s3Port := s3Origin("")
+	s3Port.Port = types.Int64Value(443)
+	s3NoTLS := s3Origin("")
+	s3NoTLS.EnableTLS = types.BoolValue(false)
+	s3Upper := s3Origin("")
+	s3Upper.S3.Bucket = types.StringValue("Assets")
+	s3Upper.Host = types.StringValue("Assets.s3.eu-north-1.amazonaws.com")
+	s3WrongHost := s3Origin("")
+	s3WrongHost.Host = types.StringValue("other.s3.eu-north-1.amazonaws.com")
+	s3SecretOnly := s3Origin("x")
+	s3SecretOnly.S3.AccessKeyID = types.StringNull()
+	unknownType := httpNoPort
+	unknownType.BackendType = types.StringUnknown()
+	s3MaxAgeOnly := s3Origin("x")
+	s3MaxAgeOnly.S3.ErrorDocument = types.StringNull()
+	s3NoBucket := s3Origin("x")
+	s3NoBucket.S3.Bucket = types.StringNull()
+	s3NoRegion := s3Origin("x")
+	s3NoRegion.S3.Region = types.StringNull()
+	s3UnknownBucket := s3Origin("x")
+	s3UnknownBucket.S3.Bucket = types.StringUnknown()
+	s3UnknownBucket.S3.Region = types.StringUnknown()
+
+	cases := map[string]struct {
+		o    cdnOriginModel
+		want string
+	}{
+		"http":            {origin("o", "h", true), ""},
+		"http no port":    {httpNoPort, "port is required"},
+		"http with s3":    {httpWithS3, "requires backend_type"},
+		"s3":              {s3Origin("x"), ""},
+		"s3 no block":     {s3NoBlock, "requires an s3 block"},
+		"s3 port":         {s3Port, "must not set port"},
+		"s3 no tls":       {s3NoTLS, "enable_tls"},
+		"s3 upper case":   {s3Upper, "lower case"},
+		"s3 wrong host":   {s3WrongHost, "virtual-hosted"},
+		"s3 secret only":  {s3SecretOnly, "requires access_key_id"},
+		"unknown backend": {unknownType, ""},
+		"s3 max age only": {s3MaxAgeOnly, "requires error_document"},
+		"s3 no bucket":    {s3NoBucket, "s3 bucket is required"},
+		"s3 no region":    {s3NoRegion, "s3 region is required"},
+		"s3 unknown":      {s3UnknownBucket, ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			problems := strings.Join(cdnCheckOrigin(c.o), " ")
+			if c.want == "" && problems != "" {
+				t.Errorf("unexpected problems: %s", problems)
+			}
+			if !strings.Contains(problems, c.want) {
+				t.Errorf("problems %q do not mention %q", problems, c.want)
+			}
+		})
+	}
+}
+
+// An API without S3 support stores an S3 origin as http.
+func TestCheckS3Origins(t *testing.T) {
+	planned := cdnOriginsToAPI([]cdnOriginModel{origin("o", "h", true), s3Origin("x")})
+
+	stored := cdnOriginsToAPI([]cdnOriginModel{origin("o", "h", true), s3Origin("")})
+	if err := cdnCheckS3Origins(planned, stored); err != nil {
+		t.Errorf("stored as S3: %v", err)
+	}
+
+	stored[1].BackendType, stored[1].S3 = "", nil
+	err := cdnCheckS3Origins(planned, stored)
+	if err == nil || !strings.Contains(err.Error(), `"bucket"`) {
+		t.Errorf("stored as http: err = %v, want one naming the origin", err)
+	}
+}
+
+// The secret is sent for a new origin, a new access key id or a new secret
+// version. Otherwise it is left out and the API keeps the stored one.
+func TestS3SecretsToSend(t *testing.T) {
+	withVersion := func(secret string, version types.Int64) cdnOriginModel {
+		o := s3Origin(secret)
+		o.S3.SecretWOVersion = version
+		return o
+	}
+	v1, v2 := types.Int64Value(1), types.Int64Value(2)
+	state := []cdnOriginModel{withVersion("", v1)}
+	newKey := withVersion("S1", v1)
+	newKey.S3.AccessKeyID = types.StringValue("K2")
+
+	cases := map[string]struct {
+		config     cdnOriginModel
+		state      []cdnOriginModel
+		wantSecret string
+		wantSent   bool
+	}{
+		"same version":     {withVersion("S1", v1), state, "", false},
+		"no version":       {withVersion("S1", types.Int64Null()), []cdnOriginModel{s3Origin("")}, "", false},
+		"version bumped":   {withVersion("S2", v2), state, "S2", true},
+		"version added":    {withVersion("S1", v1), []cdnOriginModel{s3Origin("")}, "S1", true},
+		"version removed":  {withVersion("S1", types.Int64Null()), state, "S1", true},
+		"new key id":       {newKey, state, "S1", true},
+		"no state origin":  {withVersion("S1", v1), []cdnOriginModel{origin("bucket", "h", true)}, "S1", true},
+		"create":           {withVersion("S1", v1), nil, "S1", true},
+		"no secret config": {withVersion("", v2), state, "", false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			secrets := cdnS3SecretsToSend([]cdnOriginModel{c.config}, c.state)
+			got, sent := secrets[c.config.Name.ValueString()]
+			if sent != c.wantSent || got != c.wantSecret {
+				t.Errorf("sent %v %q, want %v %q", sent, got, c.wantSent, c.wantSecret)
+			}
+
+			origins := cdnOriginsToAPI([]cdnOriginModel{c.config})
+			cdnSetS3Secrets(origins, secrets)
+			if origins[0].S3.SecretAccessKey != c.wantSecret {
+				t.Errorf("payload secret = %q, want %q", origins[0].S3.SecretAccessKey, c.wantSecret)
+			}
+		})
 	}
 }

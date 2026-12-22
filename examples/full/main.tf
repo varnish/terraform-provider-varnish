@@ -53,6 +53,12 @@ resource "varnish_cdn_certificate" "example" {
 # ---------------------------------------------------------------------------
 # Service: domains + origins + the wizard configuration.
 # ---------------------------------------------------------------------------
+variable "s3_secret_access_key" {
+  type        = string
+  sensitive   = true
+  description = "Secret access key of the S3 origin's bucket."
+}
+
 resource "varnish_cdn_service" "web" {
   # Optional; defaults to the latest available answer template. Changing it
   # forces replacement.
@@ -60,7 +66,18 @@ resource "varnish_cdn_service" "web" {
 
   deployed = true # false keeps the service undeployed
 
-  # Computed (read-only): id, name, origin_secret, status, created_at, updated_at
+  # Edge auth secrets (security.edgeAuth.hmacKey and catKeyset). Write-only
+  # (Terraform 1.11+), never stored in state. Bump a version to send a new value.
+  # edge_auth_hmac_key_wo           = var.hmac_key
+  # edge_auth_hmac_key_wo_version   = 1
+  # edge_auth_cat_keyset_wo         = var.cat_keyset
+  # edge_auth_cat_keyset_wo_version = 1
+
+  # Locations to serve from, by name from data.varnish_cdn_locations: one region
+  # or several countries. [] removes the restriction, omit to keep the current choice.
+  locations = ["Sweden"]
+
+  # Computed (read-only): id, name, origin_secret, status, created_at, updated_at, location_state
 
   # ---- Domains (repeatable block) -------------------------------------
   domain {
@@ -84,7 +101,7 @@ resource "varnish_cdn_service" "web" {
   origin {
     name               = "default"            # required, unique per service
     host               = "origin.example.com" # required
-    port               = 443                  # required (use 443 with enable_tls)
+    port               = 443                  # required for http origins (use 443 with enable_tls)
     enable_tls         = true                 # connect to the origin over TLS
     allow_insecure_tls = false                # accept self-signed/invalid origin certs
     host_header        = ""                   # Host header to the origin ("" = default)
@@ -96,6 +113,27 @@ resource "varnish_cdn_service" "web" {
     port       = 80
     is_default = false
   }
+  # An S3 bucket: host is the bucket's virtual-hosted endpoint, TLS is required,
+  # and port, host_header and allow_insecure_tls stay unset.
+  # secret_access_key_wo is write-only (Terraform 1.11+) and never stored in
+  # state. Bump secret_access_key_wo_version to send a new secret.
+  origin {
+    name         = "assets"
+    host         = "assets.s3.eu-north-1.amazonaws.com"
+    enable_tls   = true
+    backend_type = "s3" # http (default) | s3
+    s3 {
+      bucket                       = "assets"
+      region                       = "eu-north-1"
+      provider                     = "aws" # aws | gcp | custom
+      access_key_id                = "AKIAEXAMPLE"
+      secret_access_key_wo         = var.s3_secret_access_key
+      secret_access_key_wo_version = 1
+      index_document               = "index.html"
+      error_document               = "/404.html"
+      error_document_max_age       = 60
+    }
+  }
 
   # ---- Wizard configuration -------------------------------------------
   # Set only the leaves you want to manage: the rest keep tracking the server
@@ -103,7 +141,8 @@ resource "varnish_cdn_service" "web" {
   # does not revert it.
   settings = {
     general = {
-      uncacheable                    = false # true disables caching entirely
+      uncacheable                    = false     # true disables caching entirely
+      debug_mode                     = "disable" # disable | enable
       enable_cacheable_ttl_override  = true
       cacheable_ttl_override         = "10m" # duration; overrides non-zero origin TTLs
       enable_error_code_ttl_override = true
@@ -168,16 +207,27 @@ resource "varnish_cdn_service" "web" {
       allow_list          = { enable = false, acl = [] }
       deny_list           = { enable = false, action = "403", acl = [] } # 400 | 403 | 404
       waf = {
-        enable = false
-        mode   = "deny" # detect | deny
-        owasp  = false
-        atomic = false
+        enable       = false
+        mode         = "deny" # detect | deny; start with detect
+        owasp        = false  # OWASP Core Rule Set
+        atomic       = false  # advanced rule set, a billed add-on; replaces owasp when true
+        skip_rule_id = []     # ids of rules that give false positives, e.g. ["942100"]
+        bypass = {
+          enable = false
+          acl    = [] # clients that skip the WAF, e.g. ["192.0.2.0/24", "!192.0.2.23"]
+        }
+      }
+      edge_auth = {
+        hmac = { enable = false, ttl = 60, token_location = "header" } # header | query
+        cat  = { enable = false, token_location = "header" }           # header | query
+        # the keys are the resource's edge_auth_*_wo attributes, see above
       }
     }
 
     # Custom rules: settings applied only to matching requests. A rule group
     # takes either paths or extensions, never both, and each rule value is JSON
-    # encoded exactly like the setting it overrides.
+    # encoded exactly like the setting it overrides. Settings that apply to the
+    # whole service (e.g. security.waf.mode) cannot be used in a rule.
     overrides = [
       {
         name       = "cache-images-long"
@@ -203,6 +253,11 @@ data "varnish_cdn_domain_dns" "www" {
 # Data source: wizard templates available to the org (raw JSON).
 # ---------------------------------------------------------------------------
 data "varnish_cdn_wizard_templates" "all" {}
+
+# ---------------------------------------------------------------------------
+# Data source: locations a service can be served from.
+# ---------------------------------------------------------------------------
+data "varnish_cdn_locations" "all" {}
 
 # ---------------------------------------------------------------------------
 # Org users (invites), in the access token's organization.

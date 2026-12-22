@@ -142,6 +142,7 @@ func cdnResources() []func() resource.Resource {
 func cdnDataSources() []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		NewCDNDomainDNSDataSource,
+		NewCDNLocationsDataSource,
 		NewCDNWizardTemplatesDataSource,
 	}
 }

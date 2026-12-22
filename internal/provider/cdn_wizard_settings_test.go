@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -14,8 +15,10 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
@@ -27,6 +30,7 @@ const wizardDefaultSettings = `{
   "settings": {
     "general.allowMethods": ["GET","HEAD","POST","PUT","PATCH","DELETE","CONNECT","OPTIONS","TRACE"],
     "general.uncacheable": false,
+    "general.debugMode": "disable",
     "general.enableCacheableTTLOverride": true,
     "general.cacheableTTLOverride": "10m",
     "general.enableErrorCodeTTLOverride": true,
@@ -95,6 +99,17 @@ const wizardDefaultSettings = `{
     "security.ratelimit.clientCreditLimit": "1m",
     "security.ratelimit.fetchRate": 1,
     "security.ratelimit.fetchCreditLimit": "1m",
+    "security.edgeAuth.hmac.enable": false,
+    "security.edgeAuth.hmac.ttl": 60,
+    "security.edgeAuth.hmac.tokenLocation": "header",
+    "security.edgeAuth.hmac.timestampHeader": "timestamp",
+    "security.edgeAuth.hmac.macHeader": "mac",
+    "security.edgeAuth.hmac.queryParam": "verify",
+    "security.edgeAuth.cat.enable": false,
+    "security.edgeAuth.cat.tokenLocation": "header",
+    "security.edgeAuth.cat.queryParam": "CAT",
+    "security.edgeAuth.hmacKey": "",
+    "security.edgeAuth.catKeyset": "",
     "optimisation.imageopt.webp": true,
     "optimisation.imageopt.quality": 80,
     "optimisation.imageopt.imagetrans.enable": false,
@@ -182,6 +197,10 @@ func TestSettingsRoundTrip(t *testing.T) {
 	overlay, diags := cdnSettingsOverlay(ctx, obj)
 	if diags.HasError() {
 		t.Fatalf("cdnSettingsOverlay: %v", diags.Errors())
+	}
+	// the secrets are write-only attributes outside the settings tree
+	for _, w := range cdnWizardSecretWires() {
+		delete(env.Settings, w)
 	}
 	if len(overlay.settings) != len(env.Settings) {
 		t.Fatalf("round-trip produced %d settings, want %d", len(overlay.settings), len(env.Settings))
@@ -552,10 +571,14 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 	var wizardIDs []string
 	wizardTypes := map[string]string{}
 	wizardOptions := map[string][]string{}
+	wizardGlobal := map[string]bool{}
+	wizardDocs := map[string]string{}
 	var collect func(f wizardJSONField)
 	collect = func(f wizardJSONField) {
 		wizardIDs = append(wizardIDs, f.StringID)
 		wizardTypes[f.StringID] = f.Type
+		wizardGlobal[f.StringID] = f.Global
+		wizardDocs[f.StringID] = f.Docs
 		if f.Type == "select" {
 			opts := make([]string, len(f.ValueOptions))
 			for i, o := range f.ValueOptions {
@@ -586,6 +609,12 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 	// a changed field type must fail here, not at apply
 	kinds := schemaKinds()
 	for id, wizardType := range wizardTypes {
+		if wizardType == "secret" {
+			if !slices.Contains(cdnWizardSecretWires(), id) {
+				t.Errorf("%s is a wizard secret but not a write-only attribute", id)
+			}
+			continue
+		}
 		want, ok := kindForWizardType[wizardType]
 		if !ok {
 			t.Errorf("%s has wizard type %q, which no schema kind covers", id, wizardType)
@@ -608,6 +637,36 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 		}
 	}
 
+	// the API drops global fields from override rules, so ValidateConfig must know them all
+	for _, f := range cdnSettingsLeaves() {
+		if f.global != wizardGlobal[f.wire] {
+			t.Errorf("%s is global = %v in the wizard but %v in the schema", f.wire, wizardGlobal[f.wire], f.global)
+		}
+	}
+
+	// every leaf explains itself and links the page the wizard links
+	for _, f := range cdnSettingsLeaves() {
+		if f.about == "" {
+			t.Errorf("%s has no description", f.wire)
+		}
+		docs := ""
+		if f.docs != "" {
+			docs = cdnDocsPath + f.docs
+		}
+		if docs != wizardDocs[f.wire] {
+			t.Errorf("%s links docs %q in the schema, want %q", f.wire, docs, wizardDocs[f.wire])
+		}
+	}
+
+	resp := &resource.SchemaResponse{}
+	(&cdnServiceResource{}).Schema(context.Background(), resource.SchemaRequest{}, resp)
+	for wire, s := range cdnWizardSecrets(cdnServiceModel{}) {
+		desc := resp.Schema.Attributes[s.attr].GetDescription()
+		if !strings.HasSuffix(desc, " See "+cdnDocsHost+wizardDocs[wire]) {
+			t.Errorf("%s description %q does not link the wizard docs %q", s.attr, desc, wizardDocs[wire])
+		}
+	}
+
 	// The fixture the other tests use must be the same document the server sends.
 	fixture := defaultSettings(t)
 	var fixtureIDs []string
@@ -623,6 +682,8 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 type wizardJSONField struct {
 	StringID     string `json:"stringId"`
 	Type         string `json:"type"`
+	Global       bool   `json:"global"`
+	Docs         string `json:"docs"`
 	ValueOptions []struct {
 		Value string `json:"value"`
 	} `json:"valueOptions"`
@@ -758,5 +819,135 @@ func TestSelectAcceptsLegacyValues(t *testing.T) {
 	}
 	if !strings.Contains(attr.Description, "allowList") {
 		t.Errorf("description does not mention the old spelling: %s", attr.Description)
+	}
+}
+
+// v27 fields, absent on services still on wizard v26.
+var wizardV27Keys = []string{
+	"general.debugMode",
+	"security.edgeAuth.hmac.enable",
+	"security.edgeAuth.hmac.ttl",
+	"security.edgeAuth.hmac.tokenLocation",
+	"security.edgeAuth.hmac.timestampHeader",
+	"security.edgeAuth.hmac.macHeader",
+	"security.edgeAuth.hmac.queryParam",
+	"security.edgeAuth.cat.enable",
+	"security.edgeAuth.cat.tokenLocation",
+	"security.edgeAuth.cat.queryParam",
+	wireHMACKey,
+	wireCatKeyset,
+}
+
+// A service on the previous wizard version only gets the older version warning.
+func TestSettingsFromAPI_OlderWizardVersion(t *testing.T) {
+	env := defaultSettings(t)
+	for _, k := range wizardV27Keys {
+		delete(env.Settings, k)
+	}
+
+	obj, diags := cdnSettingsFromAPI(context.Background(), env)
+	if diags.HasError() || obj.IsNull() {
+		t.Fatalf("want a settings object and no error, got %v", diags)
+	}
+	if len(diags.Warnings()) != 1 || diags.Warnings()[0].Summary() != "Older wizard version" {
+		t.Fatalf("want only the older wizard version warning, got %v", diags.Warnings())
+	}
+	if !strings.Contains(diags.Warnings()[0].Detail(), wireHMACKey) {
+		t.Errorf("warning does not name the missing secret: %s", diags.Warnings()[0].Detail())
+	}
+}
+
+// A wizard secret is sent on create, and on update only when its version changed.
+func TestWizardSecretsToSend(t *testing.T) {
+	v1, v2, null := types.Int64Value(1), types.Int64Value(2), types.Int64Null()
+	model := func(secret string, version types.Int64) cdnServiceModel {
+		return cdnServiceModel{HMACKeyWO: nullIfEmpty(secret), HMACKeyWOVersion: version}
+	}
+
+	cases := map[string]struct {
+		config cdnServiceModel
+		state  *cdnServiceModel
+		want   map[string]any
+	}{
+		"create":          {model("k1", null), nil, map[string]any{wireHMACKey: "k1"}},
+		"create no value": {model("", v1), nil, map[string]any{}},
+		"same version":    {model("k1", v1), new(model("", v1)), map[string]any{}},
+		"no version":      {model("k1", null), new(model("", null)), map[string]any{}},
+		"version bumped":  {model("k2", v2), new(model("", v1)), map[string]any{wireHMACKey: "k2"}},
+		"version added":   {model("k1", v1), new(model("", null)), map[string]any{wireHMACKey: "k1"}},
+		"version removed": {model("k1", null), new(model("", v1)), map[string]any{wireHMACKey: "k1"}},
+		"no value":        {model("", v2), new(model("", v1)), map[string]any{}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := cdnWizardSecretsToSend(c.config, c.state); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("sent %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// The wizard secrets are write-only attributes outside settings, so the
+// settings document still covers their string ids.
+func TestWizardSecretsSchema(t *testing.T) {
+	resp := &resource.SchemaResponse{}
+	(&cdnServiceResource{}).Schema(context.Background(), resource.SchemaRequest{}, resp)
+
+	for _, wire := range cdnWizardSecretWires() {
+		name := cdnWizardSecrets(cdnServiceModel{})[wire].attr
+		a, ok := resp.Schema.Attributes[name].(schema.StringAttribute)
+		if !ok || !a.WriteOnly || !a.Sensitive || a.Computed {
+			t.Errorf("%s = %+v, want a sensitive write-only attribute", name, resp.Schema.Attributes[name])
+		}
+		if _, ok := resp.Schema.Attributes[name+cdnWOVersionSuffix].(schema.Int64Attribute); !ok {
+			t.Errorf("%s has no version attribute", name)
+		}
+		if !slices.Contains(cdnSettingsWireKeys(), wire) {
+			t.Errorf("%s is not a known settings key", wire)
+		}
+	}
+}
+
+// Override rules for secrets and for global settings are rejected, since newer
+// APIs drop them and the apply fails.
+func TestValidateOverrides_RejectsGlobalFields(t *testing.T) {
+	ctx := context.Background()
+	r := &cdnServiceResource{}
+
+	for id, want := range map[string]struct{ err, warn bool }{
+		"general.uncacheable": {},
+		"security.waf.mode":   {err: true},
+		"general.debugMode":   {err: true},
+		wireHMACKey:           {err: true},
+		wireCatKeyset:         {err: true},
+	} {
+		t.Run(id, func(t *testing.T) {
+			env := defaultSettings(t)
+			env.Overrides = []client.CDNWizardOverride{{
+				Name:  "images",
+				Paths: []string{"/img"},
+				Rules: []client.CDNWizardRule{{StringId: id, Value: json.RawMessage(`"x"`)}},
+			}}
+			settings, diags := cdnSettingsFromAPI(ctx, env)
+			if diags.HasError() {
+				t.Fatalf("cdnSettingsFromAPI: %v", diags.Errors())
+			}
+
+			config := tfsdk.Config(planOf(t, r, serviceConfigOf(settings)))
+			cdnValidateOverrides(ctx, config, &diags)
+			wantErr := want.err
+			if diags.HasError() != wantErr {
+				t.Fatalf("error = %v, want %v", diags.Errors(), wantErr)
+			}
+			if got := diags.WarningsCount() > 0; got != want.warn {
+				t.Fatalf("warning = %v, want %v", diags.Warnings(), want.warn)
+			}
+			if want.warn && !strings.Contains(diags.Warnings()[0].Detail(), id) {
+				t.Errorf("warning does not name the setting: %s", diags.Warnings()[0].Detail())
+			}
+			if wantErr && !strings.Contains(diags.Errors()[0].Detail(), id) {
+				t.Errorf("error does not name the setting: %s", diags.Errors()[0].Detail())
+			}
+		})
 	}
 }

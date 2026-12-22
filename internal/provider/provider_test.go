@@ -113,3 +113,24 @@ func TestConfigureUnknownValues(t *testing.T) {
 		t.Errorf("unset endpoint: want the default endpoint, got %v", unset.Diagnostics)
 	}
 }
+
+// Terraform gets every schema through GetProviderSchema, which also runs the
+// framework's schema checks, such as where write-only attributes may be.
+func TestProviderSchemaValidates(t *testing.T) {
+	server, err := testAccProtoV6ProviderFactories["varnish"]()
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	resp, err := server.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatalf("GetProviderSchema: %v", err)
+	}
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Errorf("%s: %s", d.Summary, d.Detail)
+		}
+	}
+	if _, ok := resp.ResourceSchemas["varnish_cdn_service"]; !ok {
+		t.Error("varnish_cdn_service has no schema")
+	}
+}
