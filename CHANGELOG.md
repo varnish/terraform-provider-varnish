@@ -1,19 +1,27 @@
 ## 0.3.0 (2026-12-21)
 
+BREAKING CHANGES:
+
+* `varnish_cdn_service`: An override rule for a setting that applies to the whole
+  service (such as `security.waf.mode`) is now rejected at plan time. Newer APIs
+  drop such rules, which makes the apply fail with an inconsistent result. Remove
+  such rules from `settings.overrides` and set the value in `settings` instead.
+
 FEATURES:
 
 * `varnish_cdn_service`: Wizard settings follow wizard version 27. New settings
   `settings.general.debug_mode` and `settings.security.edge_auth` (HMAC and CAT
-  edge authentication). The keys `edge_auth.hmac_key` and `edge_auth.cat_keyset`
-  are stored in state (sensitive). The API never returns them, so drift cannot be
-  detected, and they are sent only when the configured value changes. Removing them
-  from the configuration does not clear them. Services on wizard version 26 keep
-  working.
+  edge authentication). The keys are the write-only attributes
+  `edge_auth_hmac_key_wo` and `edge_auth_cat_keyset_wo`, which need Terraform 1.11+
+  or OpenTofu 1.11+. They are never stored in state. They are sent on create and
+  when `edge_auth_hmac_key_wo_version` or `edge_auth_cat_keyset_wo_version` changes.
+  Services on wizard version 26 keep working.
 * `varnish_cdn_service`: S3 buckets as origins, with `origin.backend_type = "s3"` and
   an `origin.s3` block. `port` is now optional, and is still required for http
-  origins. `s3.secret_access_key` is stored in state and sent like the edge
-  authentication keys. On update, an API without S3 support is refused before any
-  change. On create, the service is rolled back.
+  origins. The secret is the write-only `s3.secret_access_key_wo`, never stored in
+  state. It is sent for a new origin, and when `s3.access_key_id` or
+  `s3.secret_access_key_wo_version` changes. On update, an API without S3 support
+  is refused before any change. On create, the service is rolled back.
 * `varnish_cdn_service`: New attribute `locations`, the locations the service is
   served from, and the computed `location_state`. APIs without location support
   report an empty set and reject a non-empty one.
@@ -23,10 +31,6 @@ BUG FIXES:
 
 * `varnish_cdn_service`: Origins keep their S3 settings when read, so an origin update
   no longer turns an S3 origin created in the UI into an http origin.
-* `varnish_cdn_service`: An override rule for a setting that applies to the whole
-  service (such as `security.waf.mode`) has no effect and now gives a warning at plan
-  time. Newer APIs drop such rules, which makes the apply fail with an inconsistent
-  result. An override rule for an edge authentication key is rejected.
 
 ## 0.2.0 (2026-11-02)
   

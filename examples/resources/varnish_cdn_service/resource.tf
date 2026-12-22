@@ -40,7 +40,8 @@ resource "varnish_cdn_service" "web" {
       bucket         = "assets"
       region         = "eu-north-1"
       index_document = "index.html"
-      # A private bucket also sets access_key_id and secret_access_key.
+      # A private bucket also sets access_key_id, secret_access_key_wo and
+      # secret_access_key_wo_version.
     }
   }
 

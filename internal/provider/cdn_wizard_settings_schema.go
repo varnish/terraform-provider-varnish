@@ -47,8 +47,6 @@ const (
 	// kindCsvList is stored as one comma separated string, so entries cannot hold a comma
 	kindCsvList
 	kindNameValueRows
-	// kindSecret is write-only: reads return ""
-	kindSecret
 )
 
 // cdnSettingsField is a group (children) or a leaf (wizard string id and kind).
@@ -60,7 +58,7 @@ type cdnSettingsField struct {
 	options   []string // select values, in wizard order (kindString only)
 	legacy    []string // older wizard spellings of options, still valid on old services
 	dflt      string   // wizard-shipped default, shown in the description
-	global    bool     // service wide, newer APIs drop it from override rules
+	global    bool     // service wide, not allowed in override rules
 	children  []cdnSettingsField
 }
 
@@ -96,7 +94,7 @@ func (f cdnSettingsField) withLegacy(values ...string) cdnSettingsField {
 	return f
 }
 
-// asGlobal marks a leaf that has no effect in override rules.
+// asGlobal marks a leaf that is not allowed in override rules.
 func (f cdnSettingsField) asGlobal() cdnSettingsField {
 	f.global = true
 	return f
@@ -240,8 +238,6 @@ var cdnSettingsTree = []cdnSettingsField{
 				lsel("security.edgeAuth.cat.tokenLocation", "header", "header", "query"),
 				lf(kindString, "security.edgeAuth.cat.queryParam"),
 			),
-			lf(kindSecret, "security.edgeAuth.hmacKey").asGlobal(),
-			lf(kindSecret, "security.edgeAuth.catKeyset").asGlobal(),
 		),
 	),
 	grp("optimisation",
@@ -269,8 +265,8 @@ const cdnSettingsDescription = "Wizard (caching/security/routing) configuration.
 
 const cdnOverridesDescription = "Custom rules: settings applied only to requests matching the given paths, extensions or origin. " +
 	"The list is declared in full and is applied in order. " +
-	"Settings that apply to the whole service, marked as such in their description, have no effect in an override. " +
-	"Secret settings cannot be used in an override."
+	"Settings that apply to the whole service, marked as such in their description, cannot be used in an override, " +
+	"and neither can the edge auth secrets."
 
 // cdnSettingsAttribute builds the typed settings attribute of varnish_cdn_service.
 func cdnSettingsAttribute() schema.SingleNestedAttribute {
@@ -319,7 +315,7 @@ func (f cdnSettingsField) attribute() schema.Attribute {
 
 	desc := "Wizard setting " + f.wire + "."
 	if f.global {
-		desc += " Applies to the whole service. An override rule for it has no effect."
+		desc += " Applies to the whole service, so it cannot be used in an override rule."
 	}
 	switch f.kind {
 	case kindBool:
@@ -344,12 +340,6 @@ func (f cdnSettingsField) attribute() schema.Attribute {
 			Description:   desc + " Entries must not contain a comma.",
 			PlanModifiers: keepList,
 		}
-	case kindSecret:
-		return schema.StringAttribute{Optional: true, Computed: true, Sensitive: true,
-			Description: desc + " Stored in state (sensitive). The API never returns it, so drift cannot be detected. " +
-				"It is sent only when the configured value changes, so a secret rotated outside Terraform is not overwritten " +
-				"by an unrelated change. Removing it from the configuration does not clear the stored secret.",
-			PlanModifiers: keepString}
 	case kindNameValueRows:
 		if f.sensitive {
 			desc += " Row values are treated as secrets and hidden from plan output."

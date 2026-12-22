@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -256,11 +255,4 @@ func cdnSettingsKeepPlanned(ctx context.Context, config, plan, applied attr.Valu
 	obj, d := types.ObjectValue(a.AttributeTypes(ctx), attrs)
 	diags.Append(d...)
 	return obj
-}
-
-// cdnConfigSettings reads the settings the configuration sets.
-func cdnConfigSettings(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) types.Object {
-	var settings types.Object
-	diags.Append(config.GetAttribute(ctx, path.Root(cdnSettingsAttrName), &settings)...)
-	return settings
 }

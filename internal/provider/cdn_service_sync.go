@@ -45,13 +45,12 @@ func cdnOriginToAPI(m cdnOriginModel) client.ServiceOrigin {
 
 func cdnOriginS3ToAPI(m cdnOriginS3Model) *client.ServiceOriginS3 {
 	s := &client.ServiceOriginS3{
-		Bucket:          m.Bucket.ValueString(),
-		Region:          m.Region.ValueString(),
-		Provider:        m.Provider.ValueString(),
-		AccessKeyID:     m.AccessKeyID.ValueString(),
-		SecretAccessKey: m.SecretAccessKey.ValueString(),
-		IndexDocument:   m.IndexDocument.ValueString(),
-		ErrorDocument:   m.ErrorDocument.ValueString(),
+		Bucket:        m.Bucket.ValueString(),
+		Region:        m.Region.ValueString(),
+		Provider:      m.Provider.ValueString(),
+		AccessKeyID:   m.AccessKeyID.ValueString(),
+		IndexDocument: m.IndexDocument.ValueString(),
+		ErrorDocument: m.ErrorDocument.ValueString(),
 	}
 	if !m.ErrorDocumentMaxAge.IsNull() && !m.ErrorDocumentMaxAge.IsUnknown() {
 		maxAge := int(m.ErrorDocumentMaxAge.ValueInt64())
@@ -104,7 +103,8 @@ func cdnOriginS3ToModel(s client.ServiceOriginS3, prior *cdnOriginS3Model) *cdnO
 		Region:              types.StringValue(s.Region),
 		Provider:            types.StringValue(s.Provider),
 		AccessKeyID:         nullIfEmpty(s.AccessKeyID),
-		SecretAccessKey:     types.StringNull(),
+		SecretWO:            types.StringNull(),
+		SecretWOVersion:     types.Int64Null(),
 		IndexDocument:       nullIfEmpty(s.IndexDocument),
 		ErrorDocument:       nullIfEmpty(s.ErrorDocument),
 		ErrorDocumentMaxAge: types.Int64Null(),
@@ -112,9 +112,9 @@ func cdnOriginS3ToModel(s client.ServiceOriginS3, prior *cdnOriginS3Model) *cdnO
 	if s.ErrorDocumentMaxAge != nil {
 		m.ErrorDocumentMaxAge = types.Int64Value(int64(*s.ErrorDocumentMaxAge))
 	}
-	// reads never return the secret, and an access key id the config leaves out stays unmanaged
+	// the API has no secret version, and an access key id the config leaves out stays unmanaged
 	if prior != nil {
-		m.SecretAccessKey = prior.SecretAccessKey
+		m.SecretWOVersion = prior.SecretWOVersion
 		if prior.AccessKeyID.IsNull() {
 			m.AccessKeyID = types.StringNull()
 		}
@@ -236,25 +236,36 @@ func cdnHasS3Origin(origins []client.ServiceOrigin) bool {
 	return false
 }
 
-// cdnOmitUnchangedS3Secrets blanks secrets equal to their state value when the
-// access key id is unchanged or unset. The API then keeps the stored secret,
-// which may have been rotated outside Terraform. With another key id the API
-// only accepts the pair, so the secret is sent.
-func cdnOmitUnchangedS3Secrets(origins []client.ServiceOrigin, state []cdnOriginModel) {
-	prior := make(map[string]client.ServiceOriginS3, len(state))
+// cdnS3SecretsToSend returns the configured S3 secrets to write, by origin name.
+// A secret is sent unless state has the origin with the same access key id and
+// secret version. The API keeps the stored secret when it gets "".
+func cdnS3SecretsToSend(config, state []cdnOriginModel) map[string]string {
+	prior := make(map[string]*cdnOriginS3Model, len(state))
 	for _, o := range state {
 		if o.S3 != nil {
-			prior[o.Name.ValueString()] = *cdnOriginS3ToAPI(*o.S3)
+			prior[o.Name.ValueString()] = o.S3
 		}
 	}
-	for i := range origins {
-		s3 := origins[i].S3
-		p, ok := prior[origins[i].Name]
-		if s3 == nil || !ok || s3.SecretAccessKey == "" || s3.SecretAccessKey != p.SecretAccessKey {
+
+	out := map[string]string{}
+	for _, o := range config {
+		if o.S3 == nil || o.S3.SecretWO.IsNull() || o.S3.SecretWO.IsUnknown() {
 			continue
 		}
-		if s3.AccessKeyID == "" || s3.AccessKeyID == p.AccessKeyID {
-			s3.SecretAccessKey = ""
+		name := o.Name.ValueString()
+		if p, ok := prior[name]; ok && p.AccessKeyID.Equal(o.S3.AccessKeyID) && p.SecretWOVersion.Equal(o.S3.SecretWOVersion) {
+			continue
+		}
+		out[name] = o.S3.SecretWO.ValueString()
+	}
+	return out
+}
+
+// cdnSetS3Secrets writes secrets into the S3 origins they belong to.
+func cdnSetS3Secrets(origins []client.ServiceOrigin, secrets map[string]string) {
+	for i := range origins {
+		if s, ok := secrets[origins[i].Name]; ok && origins[i].S3 != nil {
+			origins[i].S3.SecretAccessKey = s
 		}
 	}
 }

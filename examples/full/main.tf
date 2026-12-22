@@ -66,6 +66,13 @@ resource "varnish_cdn_service" "web" {
 
   deployed = true # false keeps the service undeployed
 
+  # Edge auth secrets (security.edgeAuth.hmacKey and catKeyset). Write-only
+  # (Terraform 1.11+), never stored in state. Bump a version to send a new value.
+  # edge_auth_hmac_key_wo           = var.hmac_key
+  # edge_auth_hmac_key_wo_version   = 1
+  # edge_auth_cat_keyset_wo         = var.cat_keyset
+  # edge_auth_cat_keyset_wo_version = 1
+
   # Locations to serve from, by name from data.varnish_cdn_locations: one region
   # or several countries. [] removes the restriction, omit to keep the current choice.
   locations = ["Sweden"]
@@ -108,20 +115,23 @@ resource "varnish_cdn_service" "web" {
   }
   # An S3 bucket: host is the bucket's virtual-hosted endpoint, TLS is required,
   # and port, host_header and allow_insecure_tls stay unset.
+  # secret_access_key_wo is write-only (Terraform 1.11+) and never stored in
+  # state. Bump secret_access_key_wo_version to send a new secret.
   origin {
     name         = "assets"
     host         = "assets.s3.eu-north-1.amazonaws.com"
     enable_tls   = true
     backend_type = "s3" # http (default) | s3
     s3 {
-      bucket                 = "assets"
-      region                 = "eu-north-1"
-      provider               = "aws" # aws | gcp | custom
-      access_key_id          = "AKIAEXAMPLE"
-      secret_access_key      = var.s3_secret_access_key # stored in state (sensitive), drift is not detected
-      index_document         = "index.html"
-      error_document         = "/404.html"
-      error_document_max_age = 60
+      bucket                       = "assets"
+      region                       = "eu-north-1"
+      provider                     = "aws" # aws | gcp | custom
+      access_key_id                = "AKIAEXAMPLE"
+      secret_access_key_wo         = var.s3_secret_access_key
+      secret_access_key_wo_version = 1
+      index_document               = "index.html"
+      error_document               = "/404.html"
+      error_document_max_age       = 60
     }
   }
 
@@ -205,16 +215,14 @@ resource "varnish_cdn_service" "web" {
       edge_auth = {
         hmac = { enable = false, ttl = 60, token_location = "header" } # header | query
         cat  = { enable = false, token_location = "header" }           # header | query
-        # secrets: stored in state (sensitive), drift is not detected
-        # hmac_key   = var.hmac_key
-        # cat_keyset = var.cat_keyset
+        # the keys are the resource's edge_auth_*_wo attributes, see above
       }
     }
 
     # Custom rules: settings applied only to matching requests. A rule group
     # takes either paths or extensions, never both, and each rule value is JSON
     # encoded exactly like the setting it overrides. Settings that apply to the
-    # whole service (e.g. security.waf.mode) have no effect in a rule.
+    # whole service (e.g. security.waf.mode) cannot be used in a rule.
     overrides = [
       {
         name       = "cache-images-long"

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -195,6 +197,10 @@ func TestSettingsRoundTrip(t *testing.T) {
 	overlay, diags := cdnSettingsOverlay(ctx, obj)
 	if diags.HasError() {
 		t.Fatalf("cdnSettingsOverlay: %v", diags.Errors())
+	}
+	// the secrets are write-only attributes outside the settings tree
+	for _, w := range cdnWizardSecretWires() {
+		delete(env.Settings, w)
 	}
 	if len(overlay.settings) != len(env.Settings) {
 		t.Fatalf("round-trip produced %d settings, want %d", len(overlay.settings), len(env.Settings))
@@ -601,6 +607,12 @@ func TestSettingsSchemaCoversWizardVersion(t *testing.T) {
 	// a changed field type must fail here, not at apply
 	kinds := schemaKinds()
 	for id, wizardType := range wizardTypes {
+		if wizardType == "secret" {
+			if !slices.Contains(cdnWizardSecretWires(), id) {
+				t.Errorf("%s is a wizard secret but not a write-only attribute", id)
+			}
+			continue
+		}
 		want, ok := kindForWizardType[wizardType]
 		if !ok {
 			t.Errorf("%s has wizard type %q, which no schema kind covers", id, wizardType)
@@ -664,7 +676,6 @@ var kindForWizardType = map[string]cdnSettingsKind{
 	"country-select": kindStringList,
 	"csv":            kindCsvList,
 	"multi-array":    kindNameValueRows,
-	"secret":         kindSecret,
 }
 
 // schemaKinds indexes the schema's leaf kinds by string id.
@@ -798,10 +809,8 @@ var wizardV27Keys = []string{
 	"security.edgeAuth.cat.tokenLocation",
 	"security.edgeAuth.cat.queryParam",
 	wireHMACKey,
-	"security.edgeAuth.catKeyset",
+	wireCatKeyset,
 }
-
-const wireHMACKey = "security.edgeAuth.hmacKey"
 
 // A service on the previous wizard version only gets the older version warning.
 func TestSettingsFromAPI_OlderWizardVersion(t *testing.T) {
@@ -817,66 +826,74 @@ func TestSettingsFromAPI_OlderWizardVersion(t *testing.T) {
 	if len(diags.Warnings()) != 1 || diags.Warnings()[0].Summary() != "Older wizard version" {
 		t.Fatalf("want only the older wizard version warning, got %v", diags.Warnings())
 	}
-	if !objectAt(t, obj, "security", "edge_auth", "hmac_key").IsNull() {
-		t.Error("a secret the wizard version lacks must be null")
+	if !strings.Contains(diags.Warnings()[0].Detail(), wireHMACKey) {
+		t.Errorf("warning does not name the missing secret: %s", diags.Warnings()[0].Detail())
 	}
 }
 
-// The API reads secrets back as "", so state keeps the prior value.
-func TestSettingsSecretKeepsPrior(t *testing.T) {
-	ctx := context.Background()
-	hmacPath := []string{"security", "edge_auth", "hmac_key"}
-
-	applied, diags := cdnSettingsFromAPI(ctx, defaultSettings(t))
-	if diags.HasError() {
-		t.Fatalf("cdnSettingsFromAPI: %v", diags.Errors())
-	}
-	if got := objectAt(t, applied, hmacPath...); !got.Equal(types.StringValue("")) {
-		t.Fatalf("hmac_key read as %v, want \"\"", got)
-	}
-	prior := settingsWith(t, map[string]any{wireHMACKey: "k1"})
-
-	got := cdnKeepSecrets(ctx, cdnSettingsTree, prior, applied, &diags)
-	if diags.HasError() {
-		t.Fatalf("cdnKeepSecrets: %v", diags.Errors())
-	}
-	if v := objectAt(t, got, hmacPath...); !v.Equal(types.StringValue("k1")) {
-		t.Errorf("hmac_key = %v, want the prior k1", v)
-	}
-	if v := objectAt(t, got, "security", "edge_auth", "cat_keyset"); !v.Equal(types.StringValue("")) {
-		t.Errorf("cat_keyset = %v, want \"\"", v)
-	}
-	if !objectAt(t, got, "general", "uncacheable").Equal(objectAt(t, applied, "general", "uncacheable")) {
-		t.Error("a non-secret leaf must keep its applied value")
+// A wizard secret is sent on create, and on update only when its version changed.
+func TestWizardSecretsToSend(t *testing.T) {
+	v1, v2, null := types.Int64Value(1), types.Int64Value(2), types.Int64Null()
+	model := func(secret string, version types.Int64) cdnServiceModel {
+		return cdnServiceModel{HMACKeyWO: nullIfEmpty(secret), HMACKeyWOVersion: version}
 	}
 
-	// import: nothing to keep
-	if got := cdnKeepSecrets(ctx, cdnSettingsTree, types.ObjectNull(cdnSettingsObjectType().AttrTypes), applied, &diags); !got.Equal(applied) {
-		t.Error("a null prior must leave the applied settings as they are")
+	cases := map[string]struct {
+		config cdnServiceModel
+		state  *cdnServiceModel
+		want   map[string]any
+	}{
+		"create":          {model("k1", null), nil, map[string]any{wireHMACKey: "k1"}},
+		"create no value": {model("", v1), nil, map[string]any{}},
+		"same version":    {model("k1", v1), new(model("", v1)), map[string]any{}},
+		"no version":      {model("k1", null), new(model("", null)), map[string]any{}},
+		"version bumped":  {model("k2", v2), new(model("", v1)), map[string]any{wireHMACKey: "k2"}},
+		"version added":   {model("k1", v1), new(model("", null)), map[string]any{wireHMACKey: "k1"}},
+		"version removed": {model("k1", null), new(model("", v1)), map[string]any{wireHMACKey: "k1"}},
+		"no value":        {model("", v2), new(model("", v1)), map[string]any{}},
 	}
-
-	// a configured secret goes out in the overlay
-	overlay, diags := cdnSettingsOverlay(ctx, hclSettings(t, wireHMACKey, types.StringValue("k2")))
-	if diags.HasError() || overlay.settings[wireHMACKey] != "k2" {
-		t.Errorf("overlay = %v, %v; want hmac key k2", overlay.settings, diags)
-	}
-
-	if !leafAttribute(t, wireHMACKey).IsSensitive() {
-		t.Error("hmac_key must be sensitive")
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := cdnWizardSecretsToSend(c.config, c.state); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("sent %v, want %v", got, c.want)
+			}
+		})
 	}
 }
 
-// Override rules for secrets are rejected. Rules for global settings only warn,
-// since older APIs keep them and 0.2.0 configs must still plan.
+// The wizard secrets are write-only attributes outside settings, so the
+// settings document still covers their string ids.
+func TestWizardSecretsSchema(t *testing.T) {
+	resp := &resource.SchemaResponse{}
+	(&cdnServiceResource{}).Schema(context.Background(), resource.SchemaRequest{}, resp)
+
+	for _, wire := range cdnWizardSecretWires() {
+		name := cdnWizardSecrets(cdnServiceModel{})[wire].attr
+		a, ok := resp.Schema.Attributes[name].(schema.StringAttribute)
+		if !ok || !a.WriteOnly || !a.Sensitive || a.Computed {
+			t.Errorf("%s = %+v, want a sensitive write-only attribute", name, resp.Schema.Attributes[name])
+		}
+		if _, ok := resp.Schema.Attributes[name+cdnWOVersionSuffix].(schema.Int64Attribute); !ok {
+			t.Errorf("%s has no version attribute", name)
+		}
+		if !slices.Contains(cdnSettingsWireKeys(), wire) {
+			t.Errorf("%s is not a known settings key", wire)
+		}
+	}
+}
+
+// Override rules for secrets and for global settings are rejected, since newer
+// APIs drop them and the apply fails.
 func TestValidateOverrides_RejectsGlobalFields(t *testing.T) {
 	ctx := context.Background()
 	r := &cdnServiceResource{}
 
 	for id, want := range map[string]struct{ err, warn bool }{
 		"general.uncacheable": {},
-		"security.waf.mode":   {warn: true},
-		"general.debugMode":   {warn: true},
+		"security.waf.mode":   {err: true},
+		"general.debugMode":   {err: true},
 		wireHMACKey:           {err: true},
+		wireCatKeyset:         {err: true},
 	} {
 		t.Run(id, func(t *testing.T) {
 			env := defaultSettings(t)

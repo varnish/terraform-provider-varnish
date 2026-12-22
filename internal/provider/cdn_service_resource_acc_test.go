@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
 )
@@ -70,12 +71,14 @@ const (
 	testLocationEnv       = "VARNISH_TEST_LOCATION"
 )
 
-// serviceConfigWithS3 adds an s3 origin next to the default http origin. Nothing
-// probes the bucket on create or update, so a made-up public bucket works.
-func serviceConfigWithS3(fqdn, host, indexDocument string, withKeys bool) string {
+// serviceConfigWithS3 adds an s3 origin next to the default http origin, with
+// credentials at secret version keysVersion, or none when it is 0. Nothing
+// probes the bucket on create or update, so a made-up bucket works.
+func serviceConfigWithS3(fqdn, host, indexDocument string, keysVersion int) string {
 	keys := ""
-	if withKeys {
-		keys = fmt.Sprintf("      access_key_id     = %q\n      secret_access_key = %q\n", testS3AccessKeyID, testS3SecretAccessKey)
+	if keysVersion > 0 {
+		keys = fmt.Sprintf("      access_key_id                = %q\n      secret_access_key_wo         = %q\n"+
+			"      secret_access_key_wo_version = %d\n", testS3AccessKeyID, testS3SecretAccessKey, keysVersion)
 	}
 	return fmt.Sprintf(`
 resource "varnish_cdn_service" "test" {
@@ -357,15 +360,26 @@ func TestAccService_allOptionsIdempotent(t *testing.T) {
 
 func TestAccService_s3Origin(t *testing.T) {
 	fqdn := acctest.RandomWithPrefix("tf-acc") + ".example.com"
-	cfg := serviceConfigWithS3(fqdn, "nginx-1.example.com", "index.html", false)
-	cfgKeys := serviceConfigWithS3(fqdn, "nginx-1.example.com", "default.html", true)
-	cfgKeptKeys := serviceConfigWithS3(fqdn, "nginx-1.example.com", "home.html", true)
+	cfg := serviceConfigWithS3(fqdn, "nginx-1.example.com", "index.html", 0)
+	cfgKeys := serviceConfigWithS3(fqdn, "nginx-1.example.com", "default.html", 1)
+	cfgSameVersion := serviceConfigWithS3(fqdn, "nginx-1.example.com", "home.html", 1)
+	cfgNewVersion := serviceConfigWithS3(fqdn, "nginx-1.example.com", "home.html", 2)
 	const s3Origin = "origin.1."
+
+	keysAt := func(version string) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id", testS3AccessKeyID),
+			resource.TestCheckNoResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key_wo"),
+			resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key_wo_version", version),
+		)
+	}
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testAccCheckServiceDestroyed,
+		// write-only attributes
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_11_0)},
 		Steps: []resource.TestStep{
 			{
 				Config: cfg,
@@ -402,8 +416,7 @@ func TestAccService_s3Origin(t *testing.T) {
 				Config: cfgKeys,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.index_document", "default.html"),
-					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id", testS3AccessKeyID),
-					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key", testS3SecretAccessKey),
+					keysAt("1"),
 				),
 			},
 			{
@@ -411,15 +424,23 @@ func TestAccService_s3Origin(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				Config: cfgKeptKeys,
+				// same version: the secret is not sent again
+				Config: cfgSameVersion,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.index_document", "home.html"),
-					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.access_key_id", testS3AccessKeyID),
-					resource.TestCheckResourceAttr("varnish_cdn_service.test", s3Origin+"s3.secret_access_key", testS3SecretAccessKey),
+					keysAt("1"),
 				),
 			},
 			{
-				Config:   cfgKeptKeys,
+				Config:   cfgSameVersion,
+				PlanOnly: true,
+			},
+			{
+				Config: cfgNewVersion,
+				Check:  keysAt("2"),
+			},
+			{
+				Config:   cfgNewVersion,
 				PlanOnly: true,
 			},
 			{

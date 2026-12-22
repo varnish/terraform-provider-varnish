@@ -281,7 +281,8 @@ func s3Origin(secret string) cdnOriginModel {
 		Region:              types.StringValue("eu-north-1"),
 		Provider:            types.StringValue(client.S3ProviderAWS),
 		AccessKeyID:         types.StringValue("AKID"),
-		SecretAccessKey:     nullIfEmpty(secret),
+		SecretWO:            nullIfEmpty(secret),
+		SecretWOVersion:     types.Int64Null(),
 		IndexDocument:       types.StringValue("index.html"),
 		ErrorDocument:       types.StringValue("/404.html"),
 		ErrorDocumentMaxAge: types.Int64Value(0),
@@ -289,31 +290,27 @@ func s3Origin(secret string) cdnOriginModel {
 	return o
 }
 
-// An S3 origin survives a write and a read, and the secret the API never
-// returns is kept from state.
+// An S3 origin survives a write and a read. The secret version, which the API
+// does not have, is kept from state.
 func TestOriginS3RoundTrip(t *testing.T) {
-	planned := s3Origin("s3cret")
+	planned := s3Origin("")
+	planned.S3.SecretWOVersion = types.Int64Value(1)
 
 	sent := cdnOriginToAPI(planned)
-	if sent.BackendType != client.OriginBackendS3 || sent.S3 == nil || sent.S3.SecretAccessKey != "s3cret" ||
+	if sent.BackendType != client.OriginBackendS3 || sent.S3 == nil || sent.S3.SecretAccessKey != "" ||
 		sent.S3.ErrorDocumentMaxAge == nil || *sent.S3.ErrorDocumentMaxAge != 0 || sent.Port != 0 {
 		t.Fatalf("sent = %+v %+v", sent, sent.S3)
 	}
 
-	// what a GET returns: the secret scrubbed
 	read := sent
-	s3 := *sent.S3
-	s3.SecretAccessKey = ""
-	read.S3 = &s3
-
 	got := cdnOrderedOrigins([]cdnOriginModel{planned}, []client.ServiceOrigin{read})
 	if len(got) != 1 || !reflect.DeepEqual(got[0], planned) {
 		t.Errorf("read back %+v %+v, want %+v %+v", got[0], got[0].S3, planned, planned.S3)
 	}
 
-	// import: no state to take the secret from
+	// import: no state to take the version from
 	imported := cdnOrderedOrigins(nil, []client.ServiceOrigin{read})
-	if !imported[0].S3.SecretAccessKey.IsNull() || imported[0].S3.AccessKeyID.ValueString() != "AKID" {
+	if !imported[0].S3.SecretWO.IsNull() || !imported[0].S3.SecretWOVersion.IsNull() || imported[0].S3.AccessKeyID.ValueString() != "AKID" {
 		t.Errorf("imported s3 = %+v", imported[0].S3)
 	}
 
@@ -438,33 +435,47 @@ func TestCheckS3Origins(t *testing.T) {
 	}
 }
 
-// An unchanged secret is left out only when the API can restore it: the
-// access key id must be unchanged or unset, else the API wants the pair.
-func TestOmitUnchangedS3Secrets(t *testing.T) {
-	state := []cdnOriginModel{s3Origin("S1")}
-	rotated := s3Origin("S1")
-	rotated.S3.AccessKeyID = types.StringValue("K2")
+// The secret is sent for a new origin, a new access key id or a new secret
+// version. Otherwise it is left out and the API keeps the stored one.
+func TestS3SecretsToSend(t *testing.T) {
+	withVersion := func(secret string, version types.Int64) cdnOriginModel {
+		o := s3Origin(secret)
+		o.S3.SecretWOVersion = version
+		return o
+	}
+	v1, v2 := types.Int64Value(1), types.Int64Value(2)
+	state := []cdnOriginModel{withVersion("", v1)}
+	newKey := withVersion("S1", v1)
+	newKey.S3.AccessKeyID = types.StringValue("K2")
 
 	cases := map[string]struct {
-		planned    cdnOriginModel
+		config     cdnOriginModel
 		state      []cdnOriginModel
 		wantSecret string
+		wantSent   bool
 	}{
-		"unchanged":        {s3Origin("S1"), state, ""},
-		"new secret":       {s3Origin("S2"), state, "S2"},
-		"key id unmanaged": {func() cdnOriginModel { o := s3Origin("S1"); o.S3.AccessKeyID = types.StringNull(); return o }(), state, ""},
-		// (a) keys rotated outside Terraform: state has K2 after refresh, config goes back to AKID
-		"rotated outside": {s3Origin("S1"), []cdnOriginModel{rotated}, "S1"},
-		// (b) the config changes the key id but keeps the secret text
-		"new key id":      {rotated, state, "S1"},
-		"no state origin": {s3Origin("S1"), nil, "S1"},
+		"same version":     {withVersion("S1", v1), state, "", false},
+		"no version":       {withVersion("S1", types.Int64Null()), []cdnOriginModel{s3Origin("")}, "", false},
+		"version bumped":   {withVersion("S2", v2), state, "S2", true},
+		"version added":    {withVersion("S1", v1), []cdnOriginModel{s3Origin("")}, "S1", true},
+		"version removed":  {withVersion("S1", types.Int64Null()), state, "S1", true},
+		"new key id":       {newKey, state, "S1", true},
+		"no state origin":  {withVersion("S1", v1), []cdnOriginModel{origin("bucket", "h", true)}, "S1", true},
+		"create":           {withVersion("S1", v1), nil, "S1", true},
+		"no secret config": {withVersion("", v2), state, "", false},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			origins := cdnOriginsToAPI([]cdnOriginModel{c.planned})
-			cdnOmitUnchangedS3Secrets(origins, c.state)
-			if got := origins[0].S3.SecretAccessKey; got != c.wantSecret {
-				t.Errorf("sent secret = %q, want %q", got, c.wantSecret)
+			secrets := cdnS3SecretsToSend([]cdnOriginModel{c.config}, c.state)
+			got, sent := secrets[c.config.Name.ValueString()]
+			if sent != c.wantSent || got != c.wantSecret {
+				t.Errorf("sent %v %q, want %v %q", sent, got, c.wantSent, c.wantSecret)
+			}
+
+			origins := cdnOriginsToAPI([]cdnOriginModel{c.config})
+			cdnSetS3Secrets(origins, secrets)
+			if origins[0].S3.SecretAccessKey != c.wantSecret {
+				t.Errorf("payload secret = %q, want %q", origins[0].S3.SecretAccessKey, c.wantSecret)
 			}
 		})
 	}

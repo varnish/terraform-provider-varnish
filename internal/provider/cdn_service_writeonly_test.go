@@ -11,11 +11,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 
 	"github.com/varnish/terraform-provider-varnish/internal/client"
 )
@@ -51,7 +53,7 @@ func TestLegacyStateRefreshesAndPlansClean(t *testing.T) {
 }
 
 // writeOnlyServer acts like the API for write-only values: it stores what is
-// written and reads the S3 secret and the wizard secret back as "". With noS3
+// written and reads the S3 secret and the wizard secrets back as "". With noS3
 // it stores origins like an API without S3 support.
 type writeOnlyServer struct {
 	svc       client.Service
@@ -59,6 +61,7 @@ type writeOnlyServer struct {
 	noS3      bool
 	sentS3    string
 	sentHMAC  any
+	sentCat   any
 	originPut int
 	deletes   int
 }
@@ -93,8 +96,8 @@ func (s *writeOnlyServer) client(t *testing.T) *client.Client {
 			if err := json.NewDecoder(r.Body).Decode(s.settings); err != nil {
 				t.Errorf("decode settings: %v", err)
 			}
-			s.sentHMAC = s.settings.Settings[wireHMACKey]
-			s.settings.Settings[wireHMACKey] = ""
+			s.sentHMAC, s.sentCat = s.settings.Settings[wireHMACKey], s.settings.Settings[wireCatKeyset]
+			s.settings.Settings[wireHMACKey], s.settings.Settings[wireCatKeyset] = "", ""
 		case r.URL.Path == servicesPath+"/7/wizard/settings":
 			_, _ = w.Write([]byte(mustJSON(t, s.settings)))
 		default:
@@ -105,25 +108,37 @@ func (s *writeOnlyServer) client(t *testing.T) *client.Client {
 	return client.New(client.Config{Endpoint: srv.URL, AccessToken: "t"})
 }
 
-// An update sends configured secrets and keeps them in state, though the API
-// reads them back as "".
-func TestUpdate_KeepsWriteOnlySecrets(t *testing.T) {
+// s3OriginAt is an S3 origin with a secret version. Config sets secret, state and plan leave it null.
+func s3OriginAt(secret string, version int64) cdnOriginModel {
+	o := s3Origin(secret)
+	o.S3.SecretWOVersion = types.Int64Value(version)
+	return o
+}
+
+// withSecretVersions sets the versions of the wizard secrets.
+func withSecretVersions(m cdnServiceModel, hmac, cat int64) cdnServiceModel {
+	m.HMACKeyWOVersion, m.CatKeysetWOVersion = types.Int64Value(hmac), types.Int64Value(cat)
+	return m
+}
+
+// An update sends the write-only secrets whose version changed. State keeps
+// the versions and never the secrets.
+func TestUpdate_SendsWriteOnlySecrets(t *testing.T) {
 	ctx := context.Background()
 
-	state := serviceState(settingsWith(t, nil))
-	state.Origins = append(state.Origins, s3Origin("old"))
+	state := withSecretVersions(serviceState(settingsWith(t, nil)), 1, 1)
+	state.Origins = append(state.Origins, s3OriginAt("", 1))
 
-	plan := state
-	plan.Origins = []cdnOriginModel{state.Origins[0], s3Origin("new")}
-	plan.Settings = settingsWith(t, map[string]any{wireHMACKey: "k1"})
-	config := serviceConfigOf(hclSettings(t, wireHMACKey, types.StringValue("k1")))
-	config.Origins = plan.Origins
+	plan := withSecretVersions(state, 2, 1)
+	plan.Origins = []cdnOriginModel{state.Origins[0], s3OriginAt("", 2)}
+	config := withSecretVersions(serviceConfigOf(types.ObjectNull(cdnSettingsObjectType().AttrTypes)), 2, 1)
+	config.Origins = []cdnOriginModel{state.Origins[0], s3OriginAt("new", 2)}
+	config.HMACKeyWO, config.CatKeysetWO = types.StringValue("k2"), types.StringValue("c1")
 
 	api := &writeOnlyServer{svc: testService(), settings: defaultSettings(t)}
 	api.svc.Origins = cdnOriginsToAPI(state.Origins)
 	// the API always sends backendType, which is how S3 support is detected
 	api.svc.Origins[0].BackendType = client.OriginBackendHTTP
-	api.svc.Origins[1].S3.SecretAccessKey = ""
 	r := &cdnServiceResource{client: api.client(t)}
 
 	resp := &resource.UpdateResponse{State: nullState(t, r), Identity: nullIdentity(t, r)}
@@ -137,28 +152,26 @@ func TestUpdate_KeepsWriteOnlySecrets(t *testing.T) {
 		t.Fatalf("update: %v", resp.Diagnostics.Errors())
 	}
 
-	if api.originPut != 1 || api.sentS3 != "new" || api.sentHMAC != "k1" {
-		t.Errorf("origin puts %d, sent s3 secret %q, sent hmac key %v; want 1, new, k1", api.originPut, api.sentS3, api.sentHMAC)
+	if api.originPut != 1 || api.sentS3 != "new" || api.sentHMAC != "k2" || api.sentCat != "" {
+		t.Errorf("origin puts %d, sent s3 secret %q, hmac key %v, cat keyset %v; want 1, new, k2 and none",
+			api.originPut, api.sentS3, api.sentHMAC, api.sentCat)
 	}
 
 	var got cdnServiceModel
 	if diags := resp.State.Get(ctx, &got); diags.HasError() {
 		t.Fatalf("state: %v", diags.Errors())
 	}
-	if got.Origins[1].S3 == nil || got.Origins[1].S3.SecretAccessKey.ValueString() != "new" {
-		t.Errorf("s3 origin = %+v, want the planned secret", got.Origins[1].S3)
-	}
-	if !got.Settings.Equal(plan.Settings) {
-		t.Error("state settings differ from the plan, Terraform would reject the apply")
+	if !planOf(t, r, got).Raw.Equal(planOf(t, r, plan).Raw) {
+		t.Errorf("state differs from the plan, Terraform would reject the apply:\nstate: %+v\nplan:  %+v", got, plan)
 	}
 
-	// a refresh keeps both secrets
+	// a refresh keeps the versions
 	refreshed, diags := r.read(ctx, 7, got)
 	if diags.HasError() || refreshed == nil {
 		t.Fatalf("read: %v", diags)
 	}
-	if refreshed.Origins[1].S3.SecretAccessKey.ValueString() != "new" || !refreshed.Settings.Equal(plan.Settings) {
-		t.Error("a refresh lost a write-only value")
+	if !planOf(t, r, *refreshed).Raw.Equal(planOf(t, r, got).Raw) {
+		t.Errorf("a refresh changed the state:\nbefore: %+v\nafter:  %+v", got, *refreshed)
 	}
 }
 
@@ -231,8 +244,6 @@ func TestOriginS3Validators(t *testing.T) {
 		{"bucket", "", false},
 		{"region", "eu-north-1\nx", false},
 		{"access_key_id", "AK,ID", false},
-		{"secret_access_key", "s3\x7fcret", false},
-		{"secret_access_key", "", true},
 	}
 	for _, c := range strCases {
 		resp := &validator.StringResponse{}
@@ -261,7 +272,7 @@ func TestModifyPlan_WarnsKeptS3Credentials(t *testing.T) {
 	r := &cdnServiceResource{}
 
 	state := serviceState(settingsWith(t, nil))
-	state.Origins = append(state.Origins, s3Origin("x"))
+	state.Origins = append(state.Origins, s3Origin(""))
 
 	unmanaged := s3Origin("")
 	unmanaged.S3.AccessKeyID = types.StringNull()
@@ -289,26 +300,29 @@ func TestModifyPlan_WarnsKeptS3Credentials(t *testing.T) {
 	}
 }
 
-// Secrets equal to state are not re-sent, so a key rotated outside Terraform
-// is not replaced by the old value from state on an unrelated change.
+// Secrets with an unchanged version are not re-sent, so a key rotated outside
+// Terraform is not replaced on an unrelated change.
 func TestUpdate_DoesNotResendUnchangedSecrets(t *testing.T) {
 	ctx := context.Background()
 
-	state := serviceState(settingsWith(t, map[string]any{wireHMACKey: "k1"}))
-	state.Origins = append(state.Origins, s3Origin("x"))
+	state := withSecretVersions(serviceState(settingsWith(t, nil)), 1, 1)
+	state.Origins = append(state.Origins, s3OriginAt("", 1))
 
-	changed := s3Origin("x")
+	changed := s3OriginAt("", 1)
 	changed.S3.IndexDocument = types.StringValue("home.html")
 	plan := state
 	plan.Origins = []cdnOriginModel{state.Origins[0], changed}
-	plan.Settings = settingsWith(t, map[string]any{wireHMACKey: "k1", wireWafMode: "detect"})
-	config := serviceConfigOf(plan.Settings)
-	config.Origins = plan.Origins
+	plan.Settings = settingsWith(t, map[string]any{wireWafMode: "detect"})
+	config := withSecretVersions(serviceConfigOf(hclSettings(t, wireWafMode, types.StringValue("detect"))), 1, 1)
+	configured, s3 := changed, *changed.S3
+	s3.SecretWO = types.StringValue("x")
+	configured.S3 = &s3
+	config.Origins = []cdnOriginModel{state.Origins[0], configured}
+	config.HMACKeyWO, config.CatKeysetWO = types.StringValue("k1"), types.StringValue("c1")
 
 	api := &writeOnlyServer{svc: testService(), settings: defaultSettings(t)}
 	api.svc.Origins = cdnOriginsToAPI(state.Origins)
 	api.svc.Origins[0].BackendType = client.OriginBackendHTTP
-	api.svc.Origins[1].S3.SecretAccessKey = ""
 	r := &cdnServiceResource{client: api.client(t)}
 
 	resp := &resource.UpdateResponse{State: nullState(t, r), Identity: nullIdentity(t, r)}
@@ -325,16 +339,17 @@ func TestUpdate_DoesNotResendUnchangedSecrets(t *testing.T) {
 	if api.originPut != 1 || api.sentS3 != "" {
 		t.Errorf("origin puts %d, sent s3 secret %q; want 1 and none", api.originPut, api.sentS3)
 	}
-	if api.settings.Settings[wireWafMode] != "detect" || api.sentHMAC != "" {
-		t.Errorf("waf mode %v, sent hmac key %v; want detect and none", api.settings.Settings[wireWafMode], api.sentHMAC)
+	if api.settings.Settings[wireWafMode] != "detect" || api.sentHMAC != "" || api.sentCat != "" {
+		t.Errorf("waf mode %v, sent hmac key %v, cat keyset %v; want detect and none",
+			api.settings.Settings[wireWafMode], api.sentHMAC, api.sentCat)
 	}
 
 	var got cdnServiceModel
 	if diags := resp.State.Get(ctx, &got); diags.HasError() {
 		t.Fatalf("state: %v", diags.Errors())
 	}
-	if got.Origins[1].S3.SecretAccessKey.ValueString() != "x" || !got.Settings.Equal(plan.Settings) {
-		t.Error("state lost a secret that was not re-sent")
+	if !planOf(t, r, got).Raw.Equal(planOf(t, r, plan).Raw) {
+		t.Errorf("state differs from the plan:\nstate: %+v\nplan:  %+v", got, plan)
 	}
 }
 
@@ -400,32 +415,140 @@ func TestCreate_RollsBackS3WithoutSupport(t *testing.T) {
 	}
 }
 
-// A create keeps the planned secrets in state, though the API reads them back as "".
-func TestCreate_KeepsWriteOnlySecrets(t *testing.T) {
+// A create sends the configured secrets and stores only their versions.
+func TestCreate_SendsWriteOnlySecrets(t *testing.T) {
 	ctx := context.Background()
 
-	plan := serviceState(settingsWith(t, map[string]any{wireHMACKey: "k1"}))
-	plan.Origins = append(plan.Origins, s3Origin("s3cret"))
-	config := serviceConfigOf(hclSettings(t, wireHMACKey, types.StringValue("k1")))
-	config.Origins = plan.Origins
+	plan := withSecretVersions(serviceState(settingsWith(t, nil)), 1, 1)
+	plan.Origins = append(plan.Origins, s3OriginAt("", 1))
+	config := withSecretVersions(serviceConfigOf(types.ObjectNull(cdnSettingsObjectType().AttrTypes)), 1, 1)
+	config.Origins = []cdnOriginModel{plan.Origins[0], s3OriginAt("s3cret", 1)}
+	config.HMACKeyWO = types.StringValue("k1")
 
 	api := &writeOnlyServer{svc: testService(), settings: defaultSettings(t)}
 	_, resp := createWith(t, api, plan, config)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("create: %v", resp.Diagnostics.Errors())
 	}
-	if api.sentS3 != "s3cret" || api.sentHMAC != "k1" || api.deletes != 0 {
-		t.Errorf("sent s3 secret %q, sent hmac key %v, deletes %d; want s3cret, k1, 0", api.sentS3, api.sentHMAC, api.deletes)
+	if api.sentS3 != "s3cret" || api.sentHMAC != "k1" || api.sentCat != "" || api.deletes != 0 {
+		t.Errorf("sent s3 secret %q, hmac key %v, cat keyset %v, deletes %d; want s3cret, k1, none, 0",
+			api.sentS3, api.sentHMAC, api.sentCat, api.deletes)
 	}
 
 	var got cdnServiceModel
 	if diags := resp.State.Get(ctx, &got); diags.HasError() {
 		t.Fatalf("state: %v", diags.Errors())
 	}
-	if got.Origins[1].S3 == nil || got.Origins[1].S3.SecretAccessKey.ValueString() != "s3cret" {
-		t.Errorf("s3 origin = %+v, want the planned secret", got.Origins[1].S3)
+	if got.Origins[1].S3 == nil || !got.Origins[1].S3.SecretWO.IsNull() || got.Origins[1].S3.SecretWOVersion.ValueInt64() != 1 {
+		t.Errorf("s3 origin = %+v, want no secret and version 1", got.Origins[1].S3)
 	}
-	if !got.Settings.Equal(plan.Settings) {
-		t.Error("state settings differ from the plan, Terraform would reject the apply")
+	if !got.HMACKeyWO.IsNull() || got.HMACKeyWOVersion.ValueInt64() != 1 || !got.Settings.Equal(plan.Settings) {
+		t.Errorf("hmac key %v version %v, settings equal %v; want null, 1, true", got.HMACKeyWO, got.HMACKeyWOVersion, got.Settings.Equal(plan.Settings))
+	}
+}
+
+// validateConfig runs the provider's config validation, as Terraform 1.11+ does, and returns the error details.
+func validateConfig(t *testing.T, config cdnServiceModel) []string {
+	t.Helper()
+	ctx := context.Background()
+	r := &cdnServiceResource{}
+	v, err := tfprotov6.NewDynamicValue(nullState(t, r).Schema.Type().TerraformType(ctx), planOf(t, r, config).Raw)
+	if err != nil {
+		t.Fatalf("dynamic value: %v", err)
+	}
+
+	server, err := testAccProtoV6ProviderFactories["varnish"]()
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	resp, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName:           "varnish_cdn_service",
+		Config:             &v,
+		ClientCapabilities: &tfprotov6.ValidateResourceConfigClientCapabilities{WriteOnlyAttributesAllowed: true},
+	})
+	if err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	var details []string
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			details = append(details, d.Detail)
+		}
+	}
+	return details
+}
+
+// A write-only secret set without its version is sent on create but never
+// after, so the version is required.
+func TestWriteOnlySecretsRequireVersion(t *testing.T) {
+	base := serviceConfigOf(types.ObjectNull(cdnSettingsObjectType().AttrTypes))
+
+	hmac := base
+	hmac.HMACKeyWO = types.StringValue("k1")
+	cat := base
+	cat.CatKeysetWO = types.StringValue("c1")
+	s3 := base
+	s3.Origins = append(append([]cdnOriginModel{}, base.Origins...), s3Origin("s1"))
+
+	all := withSecretVersions(base, 1, 1)
+	all.HMACKeyWO, all.CatKeysetWO = types.StringValue("k1"), types.StringValue("c1")
+	all.Origins = append(append([]cdnOriginModel{}, base.Origins...), s3OriginAt("s1", 1))
+
+	emptyHMAC := all
+	emptyHMAC.HMACKeyWO = types.StringValue("")
+	emptyS3 := all
+	emptyS3.Origins = append(append([]cdnOriginModel{}, base.Origins...), s3OriginAt("", 1))
+	emptyS3.Origins[1].S3.SecretWO = types.StringValue("")
+
+	badSecret := all
+	badSecret.Origins = append(append([]cdnOriginModel{}, base.Origins...), s3OriginAt("s3\x7fcret", 1))
+
+	cases := map[string]struct {
+		config cdnServiceModel
+		want   string
+	}{
+		"hmac without version": {hmac, cdnHMACKeyAttrName + cdnWOVersionSuffix},
+		"cat without version":  {cat, cdnCatKeysetAttrName + cdnWOVersionSuffix},
+		"s3 without version":   {s3, cdnS3SecretAttrName + cdnWOVersionSuffix},
+		"s3 control character": {badSecret, "control characters"},
+		"empty hmac key":       {emptyHMAC, "at least 1"},
+		"empty s3 secret":      {emptyS3, "at least 1"},
+		"all with versions":    {all, ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := strings.Join(validateConfig(t, c.config), " ")
+			if c.want == "" && strings.Contains(got, cdnWOVersionSuffix) {
+				t.Errorf("unexpected version error: %s", got)
+			}
+			if !strings.Contains(got, c.want) {
+				t.Errorf("errors %q do not mention %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The secret validator must not echo the secret into plan output or logs.
+func TestOriginS3SecretErrorHidesValue(t *testing.T) {
+	const secret = "s3cret-value,\n"
+	resp := &validator.StringResponse{}
+	cdnSecretNoCommaOrControl{}.ValidateString(context.Background(), validator.StringRequest{
+		Path:        path.Root("origin").AtListIndex(0).AtName(cdnOriginS3AttrName).AtName(cdnS3SecretAttrName),
+		ConfigValue: types.StringValue(secret),
+	}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error for a comma and a newline")
+	}
+	for _, d := range resp.Diagnostics {
+		if strings.Contains(d.Detail(), "s3cret-value") || strings.Contains(d.Summary(), "s3cret-value") {
+			t.Errorf("error shows the secret: %s: %s", d.Summary(), d.Detail())
+		}
+	}
+
+	ok := &validator.StringResponse{}
+	cdnSecretNoCommaOrControl{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: types.StringValue("s3cret")}, ok)
+	if ok.Diagnostics.HasError() {
+		t.Errorf("a plain secret is rejected: %v", ok.Diagnostics)
 	}
 }

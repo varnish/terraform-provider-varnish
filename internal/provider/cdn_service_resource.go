@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strconv"
@@ -66,6 +67,11 @@ type cdnServiceModel struct {
 	LocationState          types.String     `tfsdk:"location_state"`
 	Origins                []cdnOriginModel `tfsdk:"origin"`
 	Domains                []cdnDomainModel `tfsdk:"domain"`
+
+	HMACKeyWO          types.String `tfsdk:"edge_auth_hmac_key_wo"`
+	HMACKeyWOVersion   types.Int64  `tfsdk:"edge_auth_hmac_key_wo_version"`
+	CatKeysetWO        types.String `tfsdk:"edge_auth_cat_keyset_wo"`
+	CatKeysetWOVersion types.Int64  `tfsdk:"edge_auth_cat_keyset_wo_version"`
 }
 
 type cdnOriginModel struct {
@@ -86,7 +92,8 @@ type cdnOriginS3Model struct {
 	Region              types.String `tfsdk:"region"`
 	Provider            types.String `tfsdk:"provider"`
 	AccessKeyID         types.String `tfsdk:"access_key_id"`
-	SecretAccessKey     types.String `tfsdk:"secret_access_key"`
+	SecretWO            types.String `tfsdk:"secret_access_key_wo"`
+	SecretWOVersion     types.Int64  `tfsdk:"secret_access_key_wo_version"`
 	IndexDocument       types.String `tfsdk:"index_document"`
 	ErrorDocument       types.String `tfsdk:"error_document"`
 	ErrorDocumentMaxAge types.Int64  `tfsdk:"error_document_max_age"`
@@ -173,9 +180,15 @@ func (r *cdnServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			cdnLocationStateAttrName: schema.StringAttribute{
 				Computed: true,
-				Description: "Whether the service is served from its chosen locations: settled, migrating or blocked. " +
+				Description: "Whether the service is served from its chosen locations. settled: it is. " +
+					"migrating: normal after changing locations, and becomes settled once the move completes. " +
+					"blocked: a chosen location has no capacity, so the service stays where it was until you choose another location. " +
 					"Null when the API has no location support.",
 			},
+			cdnHMACKeyAttrName:                        cdnWizardSecretAttribute(cdnHMACKeyAttrName, wireHMACKey),
+			cdnHMACKeyAttrName + cdnWOVersionSuffix:   cdnWOVersionAttribute(cdnHMACKeyAttrName),
+			cdnCatKeysetAttrName:                      cdnWizardSecretAttribute(cdnCatKeysetAttrName, wireCatKeyset),
+			cdnCatKeysetAttrName + cdnWOVersionSuffix: cdnWOVersionAttribute(cdnCatKeysetAttrName),
 		},
 		Blocks: map[string]schema.Block{
 			"origin": schema.ListNestedBlock{
@@ -297,9 +310,60 @@ var (
 		"must be a plain file name, without a slash or a query and not starting with a dot")
 	cdnS3ErrorDocument = stringvalidator.RegexMatches(regexp.MustCompile(`^(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+$`),
 		"must be an absolute path to a file, without a query and not ending in a slash")
-	cdnS3NoCommaOrControl = stringvalidator.RegexMatches(regexp.MustCompile(`^[^\x00-\x1f\x7f,]*$`),
-		"must not contain commas or control characters")
+	cdnS3NoCommaOrControl   = stringvalidator.RegexMatches(cdnS3NoCommaOrControlRe, cdnS3NoCommaOrControlMsg)
+	cdnS3NoCommaOrControlRe = regexp.MustCompile(`^[^\x00-\x1f\x7f,]*$`)
 )
+
+const cdnS3NoCommaOrControlMsg = "must not contain commas or control characters"
+
+// cdnSecretNoCommaOrControl is cdnS3NoCommaOrControl without the value in its error.
+type cdnSecretNoCommaOrControl struct{}
+
+func (cdnSecretNoCommaOrControl) Description(context.Context) string { return cdnS3NoCommaOrControlMsg }
+
+func (cdnSecretNoCommaOrControl) MarkdownDescription(context.Context) string {
+	return cdnS3NoCommaOrControlMsg
+}
+
+func (cdnSecretNoCommaOrControl) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || cdnS3NoCommaOrControlRe.MatchString(req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid Attribute Value",
+		fmt.Sprintf("Attribute %s %s.", req.Path, cdnS3NoCommaOrControlMsg))
+}
+
+const (
+	cdnWOVersionSuffix   = "_version"
+	cdnS3SecretAttrName  = "secret_access_key_wo"
+	cdnHMACKeyAttrName   = "edge_auth_hmac_key_wo"
+	cdnCatKeysetAttrName = "edge_auth_cat_keyset_wo"
+
+	cdnWriteOnlyNote = "Write-only: not stored in state, needs Terraform 1.11+ or OpenTofu 1.11+. The API never returns it."
+)
+
+func cdnWizardSecretAttribute(name, wire string) schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:   true,
+		Sensitive:  true,
+		WriteOnly:  true,
+		Validators: []validator.String{stringvalidator.LengthAtLeast(1), cdnRequiresWOVersion(name)},
+		Description: "Wizard setting " + wire + ". Applies to the whole service. " + cdnWriteOnlyNote +
+			" Requires " + name + cdnWOVersionSuffix + ". It is sent on create, and when " + name + cdnWOVersionSuffix + " changes.",
+	}
+}
+
+// cdnRequiresWOVersion requires the sibling version, without which the secret is never sent after create.
+func cdnRequiresWOVersion(secret string) validator.String {
+	return stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName(secret + cdnWOVersionSuffix))
+}
+
+func cdnWOVersionAttribute(secret string) schema.Int64Attribute {
+	return schema.Int64Attribute{
+		Optional:    true,
+		Description: "Change it to send a new " + secret + " value.",
+	}
+}
 
 func cdnOriginS3Block() schema.SingleNestedBlock {
 	return schema.SingleNestedBlock{
@@ -327,16 +391,19 @@ func cdnOriginS3Block() schema.SingleNestedBlock {
 			"access_key_id": schema.StringAttribute{
 				Optional:   true,
 				Validators: []validator.String{stringvalidator.LengthAtLeast(1), cdnS3NoCommaOrControl},
-				Description: "Access key id of a private bucket. Set it together with secret_access_key. " +
+				Description: "Access key id of a private bucket. Set it together with secret_access_key_wo. " +
 					"The API cannot clear credentials: removing both from the configuration keeps the stored key pair.",
 			},
-			"secret_access_key": schema.StringAttribute{
+			cdnS3SecretAttrName: schema.StringAttribute{
 				Optional:   true,
 				Sensitive:  true,
-				Validators: []validator.String{cdnS3NoCommaOrControl},
-				Description: "Secret access key. Stored in state (sensitive). The API never returns it, so drift cannot be detected. " +
-					"It is sent only when the configured value changes. Removing it from the configuration keeps the stored key.",
+				WriteOnly:  true,
+				Validators: []validator.String{stringvalidator.LengthAtLeast(1), cdnSecretNoCommaOrControl{}, cdnRequiresWOVersion(cdnS3SecretAttrName)},
+				Description: "Secret access key. " + cdnWriteOnlyNote + " Requires secret_access_key_wo_version. " +
+					"It is sent when the origin is new, when access_key_id changes " +
+					"or when secret_access_key_wo_version changes. Removing it from the configuration keeps the stored key.",
 			},
+			cdnS3SecretAttrName + cdnWOVersionSuffix: cdnWOVersionAttribute(cdnS3SecretAttrName),
 			"index_document": schema.StringAttribute{
 				Optional:    true,
 				Validators:  []validator.String{cdnS3IndexDocument},
@@ -468,8 +535,8 @@ func cdnCheckOrigin(o cdnOriginModel) []string {
 			problems = append(problems, fmt.Sprintf("host %q must be the bucket's virtual-hosted endpoint, starting with %q.", host, bucket+"."))
 		}
 	}
-	if !o.S3.SecretAccessKey.IsNull() && o.S3.AccessKeyID.IsNull() {
-		problems = append(problems, "s3 secret_access_key requires access_key_id.")
+	if !o.S3.SecretWO.IsNull() && o.S3.AccessKeyID.IsNull() {
+		problems = append(problems, "s3 secret_access_key_wo requires access_key_id.")
 	}
 	if !o.S3.ErrorDocumentMaxAge.IsNull() && o.S3.ErrorDocument.IsNull() {
 		problems = append(problems, "s3 error_document_max_age requires error_document.")
@@ -507,9 +574,9 @@ func (r *cdnServiceResource) checkSupport(ctx context.Context, id int, origins [
 }
 
 func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan cdnServiceModel
+	var plan, config cdnServiceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	configured := cdnConfigSettings(ctx, req.Config, &resp.Diagnostics)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -542,6 +609,7 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 
 	allOrigins := cdnOriginsToAPI(plan.Origins)
+	cdnSetS3Secrets(allOrigins, cdnS3SecretsToSend(config.Origins, nil))
 	resp.Diagnostics.Append(r.checkSupport(ctx, 0, allOrigins, locations)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -582,7 +650,7 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 	}
 
-	settings, sdiags := r.applySettings(ctx, svc.ID, configured, types.ObjectNull(cdnSettingsObjectType().AttrTypes))
+	settings, sdiags := r.applySettings(ctx, svc.ID, config.Settings, cdnWizardSecretsToSend(config, nil))
 	resp.Diagnostics.Append(sdiags...)
 	if sdiags.HasError() {
 		rollback()
@@ -622,7 +690,7 @@ func (r *cdnServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	resp.Diagnostics.Append(diags...)
 	settingsObj, sdiags := cdnSettingsFromAPI(ctx, settings)
 	resp.Diagnostics.Append(sdiags...)
-	state.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, plan.Settings, settingsObj, &resp.Diagnostics)
+	state.Settings = settingsObj
 	if locErr != nil {
 		resp.Diagnostics.AddWarning(locationsReadFailed, fmt.Sprintf("service %d: %v.", svc.ID, locErr))
 		state.Locations, state.LocationState = types.SetNull(types.StringType), types.StringNull()
@@ -724,7 +792,7 @@ func (r *cdnServiceResource) refreshSettings(ctx context.Context, id int, state 
 	}
 
 	diags.Append(sdiags...)
-	state.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, state.Settings, settingsObj, &diags)
+	state.Settings = settingsObj
 	return diags
 }
 
@@ -743,7 +811,8 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	originsChanged := cdnOriginsChanged(state.Origins, plan.Origins)
+	s3Secrets := cdnS3SecretsToSend(config.Origins, state.Origins)
+	originsChanged := cdnOriginsChanged(state.Origins, plan.Origins) || len(s3Secrets) > 0
 	if originsChanged {
 		resp.Diagnostics.Append(r.checkSupport(ctx, id, cdnOriginsToAPI(plan.Origins), nil)...)
 		if resp.Diagnostics.HasError() {
@@ -760,7 +829,7 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	if originsChanged {
 		origins := cdnOriginsToAPI(plan.Origins)
-		cdnOmitUnchangedS3Secrets(origins, state.Origins)
+		cdnSetS3Secrets(origins, s3Secrets)
 		if err := r.client.SetOrigins(ctx, id, origins); err != nil {
 			resp.Diagnostics.AddError("Failed to update origins", err.Error())
 			return
@@ -806,9 +875,10 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// plan.Settings holds state values for unset leaves, so apply only what config sets
 	var settings *client.CDNWizardSettings
-	if !plan.Settings.Equal(state.Settings) {
+	secrets := cdnWizardSecretsToSend(config, &state)
+	if !plan.Settings.Equal(state.Settings) || len(secrets) > 0 {
 		var sdiags diag.Diagnostics
-		settings, sdiags = r.applySettings(ctx, id, config.Settings, state.Settings)
+		settings, sdiags = r.applySettings(ctx, id, config.Settings, secrets)
 		resp.Diagnostics.Append(sdiags...)
 		if sdiags.HasError() {
 			return
@@ -844,7 +914,6 @@ func (r *cdnServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 			if obj, ok := kept.(types.Object); ok {
 				newState.Settings = obj
 			}
-			newState.Settings = cdnKeepSecrets(ctx, cdnSettingsTree, plan.Settings, newState.Settings, &resp.Diagnostics)
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -929,6 +998,10 @@ func cdnServiceAPIToModel(svc *client.Service, prior cdnServiceModel) (cdnServic
 		LocationState:          prior.LocationState,
 		Origins:                cdnOrderedOrigins(prior.Origins, svc.Origins),
 		Domains:                cdnOrderedDomains(prior.Domains, svc.Domains),
+		HMACKeyWO:              types.StringNull(),
+		HMACKeyWOVersion:       prior.HMACKeyWOVersion,
+		CatKeysetWO:            types.StringNull(),
+		CatKeysetWOVersion:     prior.CatKeysetWOVersion,
 	}
 	return m, diags
 }
@@ -942,10 +1015,9 @@ func cdnAnswerTemplateID(svc *client.Service, prior types.Int64) types.Int64 {
 	return prior
 }
 
-// applySettings merges the configured settings onto the current document and
-// writes it. Nothing is written when unchanged, to avoid a redeploy. Secrets
-// equal to prior, the state settings, are not sent.
-func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configured, prior types.Object) (*client.CDNWizardSettings, diag.Diagnostics) {
+// applySettings merges the configured settings and secrets onto the current
+// document and writes it. Nothing is written when unchanged, to avoid a redeploy.
+func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configured types.Object, secrets map[string]any) (*client.CDNWizardSettings, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	live, err := r.client.GetWizardSettings(ctx, id)
@@ -956,14 +1028,18 @@ func (r *cdnServiceResource) applySettings(ctx context.Context, id int, configur
 
 	overlay, d := cdnSettingsOverlay(ctx, configured)
 	diags.Append(d...)
-	cdnDropUnchangedSecrets(ctx, overlay.settings, prior, &diags)
+	maps.Copy(overlay.settings, secrets)
 	if diags.HasError() {
 		return nil, diags
 	}
 
 	var missing []string
+	wizardSecrets := cdnWizardSecrets(cdnServiceModel{})
 	for k := range overlay.settings {
 		if _, ok := live.Settings[k]; !ok {
+			if s, isSecret := wizardSecrets[k]; isSecret {
+				k = s.attr
+			}
 			missing = append(missing, k)
 		}
 	}

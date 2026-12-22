@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -238,9 +239,9 @@ func keyList(keys []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(keys[:maxListedKeys], ", "), len(keys)-maxListedKeys)
 }
 
-// cdnSettingsWireKeys returns every wizard string id the schema covers.
+// cdnSettingsWireKeys returns every wizard string id the resource covers.
 func cdnSettingsWireKeys() []string {
-	var out []string
+	out := cdnWizardSecretWires()
 	for _, f := range cdnSettingsLeaves() {
 		out = append(out, f.wire)
 	}
@@ -266,20 +267,54 @@ func cdnSettingsLeaves() []cdnSettingsField {
 	return out
 }
 
-// cdnOverrideBlocked maps the string ids newer APIs drop from override rules to
-// whether the setting is a secret.
-func cdnOverrideBlocked() map[string]bool {
-	out := map[string]bool{}
-	for _, f := range cdnSettingsLeaves() {
-		if f.global || f.kind == kindSecret {
-			out[f.wire] = f.kind == kindSecret
+const (
+	wireHMACKey   = "security.edgeAuth.hmacKey"
+	wireCatKeyset = "security.edgeAuth.catKeyset"
+)
+
+// cdnWriteOnly is a write-only attribute and the version attribute that resends it.
+type cdnWriteOnly struct {
+	attr    string
+	value   types.String
+	version types.Int64
+}
+
+// cdnWizardSecrets maps the wizard secrets, write-only attributes outside settings, by string id.
+func cdnWizardSecrets(m cdnServiceModel) map[string]cdnWriteOnly {
+	return map[string]cdnWriteOnly{
+		wireHMACKey:   {cdnHMACKeyAttrName, m.HMACKeyWO, m.HMACKeyWOVersion},
+		wireCatKeyset: {cdnCatKeysetAttrName, m.CatKeysetWO, m.CatKeysetWOVersion},
+	}
+}
+
+func cdnWizardSecretWires() []string {
+	return slices.Collect(maps.Keys(cdnWizardSecrets(cdnServiceModel{})))
+}
+
+// cdnWizardSecretsToSend returns the configured wizard secrets to write. Without
+// prior state (create) every set secret is sent, else only those whose version
+// changed. The API keeps a secret that is not sent.
+func cdnWizardSecretsToSend(config cdnServiceModel, state *cdnServiceModel) map[string]any {
+	var prior map[string]cdnWriteOnly
+	if state != nil {
+		prior = cdnWizardSecrets(*state)
+	}
+
+	out := map[string]any{}
+	for wire, c := range cdnWizardSecrets(config) {
+		if c.value.IsNull() || c.value.IsUnknown() {
+			continue
 		}
+		if p, ok := prior[wire]; ok && p.version.Equal(c.version) {
+			continue
+		}
+		out[wire] = c.value.ValueString()
 	}
 	return out
 }
 
-// cdnValidateOverrides rejects override rules for secrets and warns on rules for
-// global settings. Older APIs keep the latter, so 0.2.0 configs must still plan.
+// cdnValidateOverrides rejects override rules for secrets and for global
+// settings. Newer APIs drop a rule for a global setting, which fails the apply.
 func cdnValidateOverrides(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) {
 	at := path.Root(cdnSettingsAttrName).AtName(cdnOverridesAttrName)
 	var overrides types.List
@@ -288,7 +323,12 @@ func cdnValidateOverrides(ctx context.Context, config tfsdk.Config, diags *diag.
 		return
 	}
 
-	blocked := cdnOverrideBlocked()
+	global := map[string]bool{}
+	for _, f := range cdnSettingsLeaves() {
+		global[f.wire] = f.global
+	}
+	secrets := cdnWizardSecrets(cdnServiceModel{})
+
 	for i, e := range overrides.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
@@ -304,62 +344,22 @@ func cdnValidateOverrides(ctx context.Context, config tfsdk.Config, diags *diag.
 				continue
 			}
 			id, ok := knownString(rule.Attributes()["string_id"])
-			secret, blockedID := blocked[id]
-			if !ok || !blockedID {
+			if !ok {
 				continue
 			}
 			rulesPath := at.AtListIndex(i).AtName("rules")
-			if secret {
+			if secret, isSecret := secrets[id]; isSecret {
 				diags.AddAttributeError(rulesPath, "Setting not allowed in an override",
-					fmt.Sprintf("%s is a secret and cannot be used in an override rule. Set it in settings instead.", id))
+					fmt.Sprintf("%s is a secret and cannot be used in an override rule. Set it with %s instead.", id, secret.attr))
 				continue
 			}
-			diags.AddAttributeWarning(rulesPath, "Override rule has no effect",
-				fmt.Sprintf("%s applies to the whole service, so an override rule for it has no effect. "+
-					"Newer API versions drop the rule, which makes the apply fail with an inconsistent result. "+
-					"Remove the rule and set it in settings instead.", id))
-		}
-	}
-}
-
-// cdnDropUnchangedSecrets removes secrets equal to their prior value from the
-// overlay. The API then keeps the stored secret, which may have been rotated
-// outside Terraform since prior was recorded.
-func cdnDropUnchangedSecrets(ctx context.Context, overlay map[string]any, prior types.Object, diags *diag.Diagnostics) {
-	stored, d := cdnSettingsOverlay(ctx, prior)
-	diags.Append(d...)
-	for _, f := range cdnSettingsLeaves() {
-		if v, ok := overlay[f.wire]; ok && f.kind == kindSecret && v == stored.settings[f.wire] {
-			delete(overlay, f.wire)
-		}
-	}
-}
-
-// cdnKeepSecrets fills secret leaves, which the API reads back as "", from prior.
-func cdnKeepSecrets(ctx context.Context, fields []cdnSettingsField, prior, applied types.Object, diags *diag.Diagnostics) types.Object {
-	if prior.IsNull() || prior.IsUnknown() || applied.IsNull() || applied.IsUnknown() {
-		return applied
-	}
-
-	attrs := maps.Clone(applied.Attributes())
-	for _, f := range fields {
-		p, a := prior.Attributes()[f.name], attrs[f.name]
-		if f.children != nil {
-			po, pok := p.(types.Object)
-			ao, aok := a.(types.Object)
-			if pok && aok {
-				attrs[f.name] = cdnKeepSecrets(ctx, f.children, po, ao, diags)
+			if global[id] {
+				diags.AddAttributeError(rulesPath, "Setting not allowed in an override",
+					fmt.Sprintf("%s applies to the whole service, so it cannot be used in an override rule. "+
+						"The API drops such a rule, which makes the apply fail. Remove the rule and set it in settings instead.", id))
 			}
-			continue
-		}
-		if f.kind == kindSecret && a != nil && a.Equal(types.StringValue("")) && p != nil && !p.IsNull() && !p.IsUnknown() {
-			attrs[f.name] = p
 		}
 	}
-
-	obj, d := types.ObjectValue(applied.AttributeTypes(ctx), attrs)
-	diags.Append(d...)
-	return obj
 }
 
 func cdnFieldFromAPI(ctx context.Context, f cdnSettingsField, settings map[string]any, diags *diag.Diagnostics) attr.Value {
